@@ -1,0 +1,40 @@
+name: unpack-temp
+on:
+  push:
+    paths:
+      - ple-repo.zip
+      - .github/workflows/unpack-temp.yml
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: write
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack harness and cloud workflow
+        shell: bash
+        run: |
+          set -eux
+          rm -rf _unpack
+          mkdir _unpack
+          unzip -q ple-repo.zip -d _unpack
+          find _unpack -maxdepth 4 -print | sort
+          HARNESS=$(find _unpack -type d -name harness | head -n 1)
+          CLOUD=$(find _unpack -type d -name cloud-docker | head -n 1)
+          test -n "$HARNESS"
+          test -n "$CLOUD"
+          cp -a "$HARNESS"/. .
+          mkdir -p .github cloud-docker
+          if [ -d "$CLOUD/.github" ]; then cp -a "$CLOUD/.github"/. .github/; fi
+          rsync -a --exclude '.github' "$CLOUD"/ cloud-docker/
+          rm -rf _unpack ple-repo.zip .github/workflows/unpack-temp.yml
+          find . -name __pycache__ -type d -not -path './.git/*' -exec rm -rf {} + || true
+          find . -name '*.pyc' -not -path './.git/*' -delete
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git status --short
+          git commit -m "Unpack harness and cloud workflow"
+          git push
