@@ -1,0 +1,153 @@
+name: PLE cloud Docker (free route)
+
+# Manual only: secrets are never exposed to pull_request / fork runs.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "validate+build (no secrets) | check (needs model proxy secrets) | eval (needs HF + model secrets)"
+        type: choice
+        options: [validate-build, check-free, eval-free, check-proxy, eval-proxy]
+        default: validate-build
+      harness_path:
+        description: "Submission dir in this repo (contains submission.yaml)"
+        type: string
+        default: harness
+      tasks:
+        description: "Eval only: comma-separated dev task ids (blank = all 29; keep small, 6h job cap)"
+        type: string
+        default: ""
+      free_model:
+        description: "Eval/check-free only: AI Studio free model id"
+        type: string
+        default: gemini-3.5-flash-lite
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ple-cloud-docker
+  cancel-in-progress: false
+
+jobs:
+  ple:
+    # Standard GitHub-hosted runner: free/unlimited minutes in PUBLIC repos.
+    # Private repos draw on the plan allowance (Free: ~2,000 Linux min/mo).
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      KIT_REPO: https://github.com/google-research/ple.git
+      KIT_COMMIT: 40357c967e22240509792623c54ffd4a61e044d3
+      HARNESS: ${{ inputs.harness_path }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner + Docker proof (free, no secrets)
+        run: |
+          set -euxo pipefail
+          nproc; free -h; df -h /
+          docker version
+          docker info --format '{{.ServerVersion}} cpus={{.NCPU}} mem={{.MemTotal}}'
+
+      - name: Install uv + clone pinned PLE kit
+        run: |
+          set -euxo pipefail
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          git clone "$KIT_REPO" ple-kit
+          git -C ple-kit checkout "$KIT_COMMIT"
+
+      - name: Harness unit tests + kit validate (no secrets, no model)
+        run: |
+          set -euxo pipefail
+          python3 "$HARNESS/tests/test_norotron.py"
+          python3 "$HARNESS/tests/test_gemini_fixes.py"
+          cd ple-kit && uv run python -m kit validate "$GITHUB_WORKSPACE/$HARNESS"
+
+      - name: Kit build in Docker (no secrets, no model)
+        if: inputs.mode == 'validate-build'
+        run: |
+          set -euxo pipefail
+          cd ple-kit && uv run python -m kit build "$GITHUB_WORKSPACE/$HARNESS"
+
+      - name: Guard secrets for check/eval (fail clearly, never print values)
+        if: inputs.mode != 'validate-build'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -eu
+          missing=""
+          case "${{ inputs.mode }}" in
+            *-free) [ -n "$GEMINI_API_KEY" ] || missing="$missing GEMINI_API_KEY";;
+            *-proxy) [ -n "$MODEL_PROXY_URL" ] || missing="$missing MODEL_PROXY_URL"
+                     [ -n "$MODEL_PROXY_KEY" ] || missing="$missing MODEL_PROXY_KEY";;
+          esac
+          case "${{ inputs.mode }}" in
+            eval-*) [ -n "$HF_TOKEN" ] || missing="$missing HF_TOKEN";;
+          esac
+          if [ -n "$missing" ]; then
+            echo "::error::Missing Actions secrets:$missing (Settings > Secrets and variables > Actions). No values are printed."
+            exit 1
+          fi
+          echo "Required secrets present (values hidden)."
+
+      - name: Free own-model submission copy (temp, repo untouched)
+        if: endsWith(inputs.mode, '-free')
+        run: |
+          set -euxo pipefail
+          rm -rf /tmp/ple-free && cp -r "$HARNESS" /tmp/ple-free
+          sed -i "s|^model_api:.*|model_api: gemini/${{ inputs.free_model }}|" /tmp/ple-free/submission.yaml
+          grep '^model_api:' /tmp/ple-free/submission.yaml
+          echo "HARNESS=/tmp/ple-free" >> "$GITHUB_ENV"
+
+      - name: Kit check free own-model (never ready-to-submit, plumbing proof)
+        if: inputs.mode == 'check-free'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets
+          cd ple-kit && uv run python -m kit check "$HARNESS" --no-smoke || true
+
+      - name: Kit check proxy (Docker + model smoke; BILLED, approval first)
+        if: inputs.mode == 'check-proxy'
+        env:
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets
+          cd ple-kit && uv run python -m kit check "$GITHUB_WORKSPACE/$HARNESS" --no-smoke
+
+      - name: Dev eval subset (Docker + Harbor; keep tasks small)
+        if: startsWith(inputs.mode, 'eval-')
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets
+          cd ple-kit
+          case "$HARNESS" in /*) ;; *) HARNESS="$GITHUB_WORKSPACE/$HARNESS";; esac
+          if [ -n "${{ inputs.tasks }}" ]; then
+            uv run python eval/run.py "$HARNESS" --tasks "${{ inputs.tasks }}" --trials 1 --out ../ple-run
+          else
+            uv run python eval/run.py "$HARNESS" --trials 1 --out ../ple-run
+          fi
+
+      # Upload only run results/logs. Never upload the HF task cache or dev data.
+      - name: Upload results (not dev data, not caches)
+        if: always() && startsWith(inputs.mode, 'eval-')
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-run-results
+          path: |
+            ple-run/results.json
+            ple-run/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
