@@ -1,0 +1,44 @@
+import sys,pathlib; sys.path.insert(0,str(pathlib.Path(__file__).parents[1]))
+from norotron.calculators import *
+from norotron.core import *
+def test_units():
+    assert abs(convert(1,"ft","m")-.3048)<1e-9
+    try: convert(1,"m","kg"); assert False
+    except ValueError: pass
+def test_electrical():
+    i,u=three_phase_current(100,480,.9); assert u=="A" and 130<i<140
+    assert conductor_ampacity_check(100,125)["ok"]
+    assert not conductor_ampacity_check(100,120)["ok"]
+def test_mechanical():
+    kw,_=pump_power_kw(.1,20,.75); assert 25<kw<27
+    assert reynolds(1000,2,.1,.001)[0]==200000
+def test_core():
+    assert route("lv cable sizing feeder voltage")[0]=="electrical"
+    g=LoopGuard(2); assert g.check("exec","ls","a") and g.check("exec","ls","a") and not g.check("exec","ls","a")
+    assert g.check("exec","ls","b")  # state-advancing retry allowed
+    c=CostGovernor(10); assert c.tier(True,.5)=="escalate_high_effort"; c.record("m",100,10); assert c.tier()=="wrap_up"
+    assert verify_deliverables("write /app/out/report.md","done",["/app/out/report.md"])["pass"]
+    assert not verify_deliverables("write /app/out/report.md","done",[])["pass"]
+
+def test_gemini_integration():
+    # Assumption logger: never abstains, audits high-impact/no-basis
+    a=AssumptionLogger(); assert a.resolve_missing("bearing_kpa",100)==100
+    a.log("live_load",5,basis="",impact="high"); assert len(a.audit())==1
+    # Stage A deterministic gate via core.verify_deliverables
+    assert verify_deliverables("write /app/out/r.md","done",["/app/out/r.md"])["pass"]
+    assert not verify_deliverables("write /app/out/r.md","",["/app/out/r.md"])["pass"]
+    # Single-model governor reserve + declared-model enforcement
+    g=CostGovernor(10,declared_model="m1"); g.record("m1",100,8.6)
+    assert g.tier()=="wrap_up" and g.tier(final_verify=True)=="standard"
+    try: g.record("other",1,0); assert False
+    except ValueError: pass
+    # Deps audit + Gemini calculators merged into calculators.py
+    assert audit_requirements("openai==3.26.1\nwebsockets==15.0.1\n")["pass"]
+    assert pf_correction_kvar(100,.8,.95)[0]>40
+    assert transformer_fla_a(500,480)[0]>600
+    assert affinity_power_ratio(.5)[0]==.125
+    assert darcy_pressure_drop_pa(.02,10,.1,1000,2)[0]==4000
+    assert duct_velocity_ms(2,.5)[0]==4
+
+if __name__=="__main__":
+    test_units();test_electrical();test_mechanical();test_core();test_gemini_integration();print("ALL TESTS OK")

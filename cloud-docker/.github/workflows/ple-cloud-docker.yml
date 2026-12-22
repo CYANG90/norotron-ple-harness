@@ -1,0 +1,125 @@
+name: PLE cloud Docker (free route)
+
+# Manual only: secrets are never exposed to pull_request / fork runs.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "validate+build (no secrets) | check (needs model proxy secrets) | eval (needs HF + model secrets)"
+        type: choice
+        options: [validate-build, check, eval]
+        default: validate-build
+      harness_path:
+        description: "Submission dir in this repo (contains submission.yaml)"
+        type: string
+        default: harness
+      tasks:
+        description: "Eval only: comma-separated dev task ids (blank = all 29; keep small, 6h job cap)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ple-cloud-docker
+  cancel-in-progress: false
+
+jobs:
+  ple:
+    # Standard GitHub-hosted runner: free/unlimited minutes in PUBLIC repos.
+    # Private repos draw on the plan allowance (Free: ~2,000 Linux min/mo).
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      KIT_REPO: https://github.com/google-research/ple.git
+      KIT_COMMIT: 40357c967e22240509792623c54ffd4a61e044d3
+      HARNESS: ${{ inputs.harness_path }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Runner + Docker proof (free, no secrets)
+        run: |
+          set -euxo pipefail
+          nproc; free -h; df -h /
+          docker version
+          docker info --format '{{.ServerVersion}} cpus={{.NCPU}} mem={{.MemTotal}}'
+
+      - name: Install uv + clone pinned PLE kit
+        run: |
+          set -euxo pipefail
+          curl -LsSf https://astral.sh/uv/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          git clone "$KIT_REPO" ple-kit
+          git -C ple-kit checkout "$KIT_COMMIT"
+
+      - name: Harness unit tests + kit validate (no secrets, no model)
+        run: |
+          set -euxo pipefail
+          python3 "$HARNESS/tests/test_norotron.py"
+          python3 "$HARNESS/tests/test_gemini_fixes.py"
+          cd ple-kit && uv run python -m kit validate "../$HARNESS"
+
+      - name: Kit build in Docker (no secrets, no model)
+        if: inputs.mode == 'validate-build'
+        run: |
+          set -euxo pipefail
+          cd ple-kit && uv run python -m kit build "../$HARNESS"
+
+      - name: Guard secrets for check/eval (fail clearly, never print values)
+        if: inputs.mode != 'validate-build'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -eu
+          missing=""
+          [ -n "$MODEL_PROXY_URL" ] || missing="$missing MODEL_PROXY_URL"
+          [ -n "$MODEL_PROXY_KEY" ] || missing="$missing MODEL_PROXY_KEY"
+          if [ "${{ inputs.mode }}" = "eval" ] && [ -z "$HF_TOKEN" ]; then
+            missing="$missing HF_TOKEN"
+          fi
+          if [ -n "$missing" ]; then
+            echo "::error::Missing Actions secrets:$missing (Settings > Secrets and variables > Actions). No values are printed."
+            exit 1
+          fi
+          echo "Required secrets present (values hidden)."
+
+      - name: Kit check (Docker + model smoke; model calls may cost)
+        if: inputs.mode == 'check'
+        env:
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets
+          cd ple-kit && uv run python -m kit check "../$HARNESS" --no-smoke
+
+      - name: Dev eval subset (Docker + Harbor; keep tasks small)
+        if: inputs.mode == 'eval'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets
+          cd ple-kit
+          if [ -n "${{ inputs.tasks }}" ]; then
+            uv run python eval/run.py "../$HARNESS" --tasks "${{ inputs.tasks }}" --trials 1 --out ../ple-run
+          else
+            uv run python eval/run.py "../$HARNESS" --trials 1 --out ../ple-run
+          fi
+
+      # Upload only run results/logs. Never upload the HF task cache or dev data.
+      - name: Upload results (not dev data, not caches)
+        if: always() && inputs.mode == 'eval'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ple-run-results
+          path: |
+            ple-run/results.json
+            ple-run/artifacts/
+          if-no-files-found: ignore
+          retention-days: 14
