@@ -12,7 +12,7 @@ on:
       harness_path:
         description: "Submission dir in this repo (contains submission.yaml)"
         type: string
-        default: harness
+        default: .
       tasks:
         description: "Eval only: comma-separated dev task ids (blank = all 29; keep small, 6h job cap)"
         type: string
