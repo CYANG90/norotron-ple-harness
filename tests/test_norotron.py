@@ -55,6 +55,15 @@ def test_speed_guard():
     t.turn(); assert t.exhausted
     ok=SpeedGuard(); ok.record_result("error: x"); ok.record_result("exit code 0\nfine")
     assert ok.errors==0 and not ok.exhausted
+    # B3 regression: normal bash exit-1 probes are NOT loop errors
+    b=SpeedGuard()
+    for _ in range(5):
+        assert b.record_result("exit code 1\ngrep: no match")
+    assert b.errors==0 and not b.exhausted
+    # salvage: never empty final summary
+    assert salvage_summary("", "") and "stopped" in salvage_summary("", "")
+    assert salvage_summary("  done ", "")=="done"
+    assert salvage_summary("", "final text")=="final text"
 
 if __name__=="__main__":
     test_units();test_electrical();test_mechanical();test_core();test_gemini_integration();test_speed_guard();print("ALL TESTS OK")

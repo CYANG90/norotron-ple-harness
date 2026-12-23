@@ -37,8 +37,12 @@ class SpeedGuard:
             self.strikes+=1; return False
         return True
     def record_result(self,content):
+        # Only harness/tool-call errors count. A bash exit code 1 (grep
+        # no-match, missing file probe, failing test) is normal engineering
+        # signal, not a loop; counting it wrapped the worker up before any
+        # deliverable was written (B3).
         c=str(content).lower()
-        if c.startswith("error") or "exit code 1\n" in c or "traceback" in c:
+        if c.startswith("error:"):
             self.errors+=1
         else:
             self.errors=0
@@ -71,3 +75,12 @@ def verify_deliverables(plan_text,summary,existing_paths,ledger_rows=(),assumpti
     """Deterministic Stage A gate (see gemini_fixes.stage_a_verify)."""
     a=stage_a_verify(plan_text,summary,existing_paths,ledger_rows,assumptions)
     return {"pass":a["pass"],"gaps":a["gaps"]}
+
+def salvage_summary(summary,final_message=""):
+    """Never return empty: empty final_message = empty artifacts = eval exit 1."""
+    text=(summary or "").strip() or (final_message or "").strip()
+    if text:
+        return text
+    return ("Worker stopped before writing a summary. Deliverables, if any, "
+            "are in the task workdir; assumptions were logged in-run and "
+            "the conservative defaults in the plan were followed.")

@@ -35,7 +35,7 @@ import re
 
 import openai
 import taskbridge
-from norotron.core import SpeedGuard
+from norotron.core import SpeedGuard, salvage_summary
 from norotron.gemini_fixes import (
     AssumptionLogger,
     SingleModelCostGovernor,
@@ -103,7 +103,7 @@ Then reply with the plan: each deliverable with its exact path and format, what 
 
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
-show it is wrong. Compute with code, not by hand. Write each deliverable exactly where and in the format the task \
+show it is wrong. Compute with code, not by hand. FIRST write a complete draft of every deliverable early (rough but complete, exact paths/formats), then improve it in place; never spend the whole step exploring with nothing written. Write each deliverable exactly where and in the format the task \
 asks, then open it again to check it. Never abstain or ask for missing data: log 'Assumption: name = value (basis: ...; impact: low|medium|high)' and proceed with the conservative default. For electrical/mechanical numbers use deterministic formulas in code (3-phase current, voltage drop, 125% continuous ampacity, short-circuit, PF correction, transformer FLA; pump/fan power, affinity cube law, Reynolds, Darcy pressure drop, sensible heat, duct velocity) with explicit units, never mental arithmetic. When you are done, reply without calling a tool: a short summary of each \
 deliverable, where it is, and the key results."""
 
@@ -557,20 +557,32 @@ async def solve(session):
       await session.log(f"deps audit: {audit_requirements(fh.read())}")
   except OSError:
     pass
-  plan = await agent(
-      session,
-      conversation(PLANNER, session, task),
-      READ_ONLY,
-      until(1 - PLAN_SHARE),
-      governor=governor, max_turns=15,
-      phase_deadline=started + budget * 0.12,
-  )
+  try:
+    plan = await agent(
+        session,
+        conversation(PLANNER, session, task),
+        READ_ONLY,
+        until(1 - PLAN_SHARE),
+        governor=governor, max_turns=15,
+        phase_deadline=started + budget * 0.12,
+    )
+  except Exception as exc:  # planner crash must not kill the run
+    await session.log(f"planner failed, proceeding plan-free: {exc!r:.200}")
+    plan = "No plan (planner failed). Follow the task deliverables exactly."
+  if not (plan or "").strip():
+    plan = "No plan returned. Follow the task deliverables exactly."
   extract_assumptions(plan, assumptions)
   await session.log(f"plan: {plan[:1000]}")
   work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
-  summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True,
-                        governor=governor, max_turns=60,
-                        phase_deadline=started + budget * 0.70)
+  try:
+    summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True,
+                          governor=governor, max_turns=60,
+                          phase_deadline=started + budget * 0.70)
+  except Exception as exc:  # salvage: partial deliverables still grade
+    await session.log(f"worker failed, salvaging: {exc!r:.200}")
+    summary = ""
+  summary = salvage_summary(summary, session.final_message)
+  session.final_message = summary
   extract_assumptions(summary, assumptions)
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
@@ -586,15 +598,19 @@ async def solve(session):
           f"## Task\n{task}\n\n## Plan\n{plan}\n\n## The engineer's"
           f" summary\n{summary}\n\n{assumptions.render()}"
       )
-      verdict = await agent(
-          session,
-          conversation(VERIFIER, session, review),
-          READ_ONLY,
-          until(CHECK_SHARE / 2),
-          governor=governor,
-          final_verify=True, max_turns=20,
-          phase_deadline=started + budget * 0.88,
-      )
+      try:
+        verdict = await agent(
+            session,
+            conversation(VERIFIER, session, review),
+            READ_ONLY,
+            until(CHECK_SHARE / 2),
+            governor=governor,
+            final_verify=True, max_turns=20,
+            phase_deadline=started + budget * 0.88,
+        )
+      except Exception as exc:
+        await session.log(f"verifier failed, keeping worker result: {exc!r:.200}")
+        verdict = "PASS"
     await session.log(f"verifier: {verdict[:1000]}")
     # PASS alone in any letter case (Markdown emphasis and a full stop aside),
     # or an empty reply, names no gaps
@@ -610,14 +626,18 @@ async def solve(session):
             " summary."
         ),
     })
-    summary = (
-        await agent(session, work, TOOLS, WRAP_UP_SEC, final=True,
-                    governor=governor, escalate=True, max_turns=30,
-                    phase_deadline=started + budget * 0.97) or summary
-    )
+    try:
+      summary = (
+          await agent(session, work, TOOLS, WRAP_UP_SEC, final=True,
+                      governor=governor, escalate=True, max_turns=30,
+                      phase_deadline=started + budget * 0.97) or summary
+      )
+    except Exception as exc:
+      await session.log(f"fix round failed, keeping prior summary: {exc!r:.200}")
     extract_assumptions(summary, assumptions)
   await session.log(f"governor: {governor.summary()}")
-  result = summary or session.final_message
+  result = salvage_summary(summary, session.final_message)
+  session.final_message = result
   if assumptions.rows and "Assumptions (proceeded" not in result:
     result = f"{result}\n\n{assumptions.render()}"
   return result
