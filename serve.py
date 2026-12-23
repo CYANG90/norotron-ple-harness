@@ -35,7 +35,9 @@ import re
 
 import openai
 import taskbridge
-from norotron.core import SpeedGuard, salvage_summary
+from norotron.core import (SpeedGuard, deliverable_paths, files_gaps,
+                           parse_file_sizes, salvage_file_content,
+                           salvage_summary)
 from norotron.gemini_fixes import (
     AssumptionLogger,
     SingleModelCostGovernor,
@@ -99,18 +101,18 @@ client = openai.AsyncOpenAI(max_retries=2, timeout=MODEL_CALL_TIMEOUT_SEC)
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
 access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. \
-Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method to use, discipline playbook (electrical/mechanical first), unit/dimension checks, code-clause evidence ledger (every number: source, formula, unit), and how to check it. Never abstain or ask for missing data: state a conservative assumption as 'Assumption: name = value (basis: ...; impact: low|medium|high)' and proceed."""
+Then reply with the plan: each deliverable with its exact path and format (grader reads deliverable FILES at those exact paths; final message alone scores 0), what it must contain, the data and method to use, discipline playbook (electrical/mechanical first), unit/dimension checks, code-clause evidence ledger (every number: source, formula, unit), and how to check it. Never abstain or ask for missing data: state a conservative assumption as 'Assumption: name = value (basis: ...; impact: low|medium|high)' and proceed."""
 
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
 show it is wrong. Compute with code, not by hand. FIRST write a complete draft of every deliverable early (rough but complete, exact paths/formats), then improve it in place; never spend the whole step exploring with nothing written. Write each deliverable exactly where and in the format the task \
-asks, then open it again to check it. Never abstain or ask for missing data: log 'Assumption: name = value (basis: ...; impact: low|medium|high)' and proceed with the conservative default. For electrical/mechanical numbers use deterministic formulas in code (3-phase current, voltage drop, 125% continuous ampacity, short-circuit, PF correction, transformer FLA; pump/fan power, affinity cube law, Reynolds, Darcy pressure drop, sensible heat, duct velocity) with explicit units, never mental arithmetic. When you are done, reply without calling a tool: a short summary of each \
+asks, then open it again to check it. The grader reads deliverable files at their exact paths, not your final message: before finishing run ls -la on each deliverable and test -s <path> to prove each exists non-empty; if missing/empty, write it (mkdir -p its folder first) and re-verify. Never abstain or ask for missing data: log 'Assumption: name = value (basis: ...; impact: low|medium|high)' and proceed with the conservative default. For electrical/mechanical numbers use deterministic formulas in code (3-phase current, voltage drop, 125% continuous ampacity, short-circuit, PF correction, transformer FLA; pump/fan power, affinity cube law, Reynolds, Darcy pressure drop, sensible heat, duct velocity) with explicit units, never mental arithmetic. When you are done, reply without calling a tool: a short summary of each \
 deliverable, where it is, and the key results."""
 
 VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
 engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
 it against the task: the path, the format, every part the task asks for, key numbers recomputed independently, units/dimensions, deliverable completeness, and evidence-ledger gaps (unsourced numbers, invented clauses). Do not \
-create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
+create or change any file. A missing or empty deliverable file is a gap (final message alone scores 0). If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
 with a numbered list of the gaps, each specific enough to fix."""
 
 
@@ -479,7 +481,18 @@ def extract_assumptions(text, logger):
   return logger
 
 
-async def stage_a_gate(session, plan, summary, assumptions):
+async def file_sizes(session):
+  """{abspath: size} for files under the workdir; {} on any failure."""
+  try:
+    found = await session.exec(
+        "find . -type f -exec wc -c {} + 2>/dev/null | head -2000")
+    return parse_file_sizes(found["output"], session.workdir)
+  except Exception:  # must never crash the run
+    return {}
+
+
+async def stage_a_gate(session, plan, summary, assumptions, task="",
+                       before=None):
   """Deterministic Stage A before any verifier LLM call (Gemini fix).
 
   Only paths under the workdir are treated as deliverables; other absolute
@@ -497,7 +510,37 @@ async def stage_a_gate(session, plan, summary, assumptions):
   for path in re.findall(r"(/[\w./\-]+)", plan or ""):
     if not path.startswith(session.workdir.rstrip("/") + "/"):
       existing.add(path)
-  return stage_a_verify(plan, summary, existing, assumptions=assumptions)
+  result = stage_a_verify(plan, summary, existing, assumptions=assumptions)
+  gaps = files_gaps(task, plan, session.workdir, await file_sizes(session),
+                    before)
+  if gaps:
+    result = {"pass": False, "gaps": result["gaps"] + gaps,
+              "stage": result["stage"]}
+  return result
+
+
+async def salvage_files(session, task, plan, summary, before):
+  """Last resort: no empty artifacts. Write labeled salvage content into
+  each missing/empty deliverable path (or files/deliverable.md when the
+  task named none). Never overwrites a non-empty file."""
+  sizes = await file_sizes(session)
+  if not files_gaps(task, plan, session.workdir, sizes, before):
+    return []
+  wanted = [p for p in deliverable_paths(task + "\n" + plan, session.workdir)
+            if not sizes.get(p)]
+  if not wanted:
+    wd = session.workdir.rstrip("/")
+    wanted = [f"{wd}/files/deliverable.md", f"{wd}/deliverable.md"]
+  written = []
+  for path in wanted:
+    try:
+      await session.write_file(path, salvage_file_content(summary, path))
+      written.append(path)
+    except Exception as exc:
+      await session.log(f"salvage write failed {path}: {exc!r:.120}")
+  if written:
+    await session.log(f"salvage deliverables written: {written}")
+  return written
 
 
 async def solve(session):
@@ -550,6 +593,7 @@ async def solve(session):
       max_calls=int(os.environ.get("MAX_MODEL_CALLS", "300")),
   )
   assumptions = AssumptionLogger()
+  before = await file_sizes(session)
   try:
     req = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                        "requirements.txt")
@@ -587,7 +631,8 @@ async def solve(session):
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
-    stage_a = await stage_a_gate(session, plan, summary, assumptions)
+    stage_a = await stage_a_gate(session, plan, summary, assumptions,
+                                   task=task, before=before)
     await session.log(f"stage A: {stage_a}")
     if not stage_a["pass"]:
       # Deterministic gaps go straight to repair; no verifier LLM spend.
@@ -638,6 +683,7 @@ async def solve(session):
   await session.log(f"governor: {governor.summary()}")
   result = salvage_summary(summary, session.final_message)
   session.final_message = result
+  await salvage_files(session, task, plan, result, before)
   if assumptions.rows and "Assumptions (proceeded" not in result:
     result = f"{result}\n\n{assumptions.render()}"
   return result

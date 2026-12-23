@@ -65,5 +65,23 @@ def test_speed_guard():
     assert salvage_summary("  done ", "")=="done"
     assert salvage_summary("", "final text")=="final text"
 
+def test_files_guard():
+    # A empty-artifact regression: grader reads files, not final_message
+    task="Write the takeoff to /app/files/takeoff.xlsx and /app/files/memo.md."
+    assert deliverable_paths(task,"/app")==["/app/files/takeoff.xlsx","/app/files/memo.md"]
+    assert deliverable_paths("see /etc/passwd.txt and output/r.md","/app")==["/app/output/r.md"]
+    sizes=parse_file_sizes("  120 ./files/memo.md\n    0 ./files/takeoff.xlsx\n  120 total\n","/app")
+    assert sizes=={"/app/files/memo.md":120,"/app/files/takeoff.xlsx":0}
+    gaps=files_gaps(task,"","/app",sizes,{})
+    assert len(gaps)==1 and "takeoff.xlsx" in gaps[0]  # empty = gap
+    assert files_gaps(task,"","/app",{"/app/files/takeoff.xlsx":9,"/app/files/memo.md":9},{})==[]
+    # no named paths + nothing created -> gap; created non-empty -> pass
+    assert files_gaps("do the task","","/app",{"/app/input.csv":50},{"/app/input.csv":50})
+    assert files_gaps("do the task","","/app",{"/app/out.md":5},{})==[]
+    # unchanged input alone does not count as created
+    assert files_gaps("do it","","/app",{"/app/in.csv":5},{"/app/in.csv":5})
+    c=salvage_file_content("key result 42","/app/files/memo.md")
+    assert "SALVAGE" in c and "key result 42" in c and len(c)>50
+
 if __name__=="__main__":
-    test_units();test_electrical();test_mechanical();test_core();test_gemini_integration();test_speed_guard();print("ALL TESTS OK")
+    test_units();test_electrical();test_mechanical();test_core();test_gemini_integration();test_speed_guard();test_files_guard();print("ALL TESTS OK")
