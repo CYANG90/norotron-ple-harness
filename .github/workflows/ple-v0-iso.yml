@@ -312,7 +312,7 @@ jobs:
           mkdir -p ple-receipt
           docker run --rm --network ple-serve-net --read-only --cap-drop ALL --security-opt no-new-privileges --user "$(id -u):$(id -g)" -e HTTPS_PROXY=http://egress:3128 -e HTTP_PROXY=http://egress:3128 -e ALL_PROXY=http://egress:3128 -e NO_PROXY= -v "$GITHUB_WORKSPACE:/work:ro" -v "$GITHUB_WORKSPACE/ple-receipt:/receipt:rw" -w /work "$IMG" python3 tools/pin_preflight.py --manifest pin_manifest.json --workflow .github/workflows/ple-v0-iso.yml --lockfile uv.lock --mode through-proxy-egress-test --execute-sweep --proxy-host egress --proxy-port 3128 --receipt-out /receipt/receipt.json
           cat ple-receipt/receipt.json
-          python3 -c "import json;r=json.load(open('ple-receipt/receipt.json'));s=r['sweep'];assert r['mode']=='through-proxy-egress-test' and r['ok'] and s['ok'] and s['through_proxy_denied'] and s['allowlist_exact']==['generativelanguage.googleapis.com:443'] and s['exceptions']==[] and s['positive_connect_status']==200 and s['turns_executed']==0 and s['model_api_calls']==0 and s['secrets_read'] is False and s['dev_tasks_touched']==0,r"
+          python3 -c "import json;r=json.load(open('ple-receipt/receipt.json'));s=r['sweep'];assert r['mode']=='through-proxy-egress-test' and r['ok'] and s['ok'] and s['through_proxy_denied'] and s['allowlist_exact']==['generativelanguage.googleapis.com:443'] and s['exceptions']==[] and s['positive_connect_status']==200 and s['metadata_denied'] and s['metadata_proxy_denied']==3 and s['metadata_direct_blocked']==3 and s['metadata_total']==3 and s['turns_executed']==0 and s['model_api_calls']==0 and s['secrets_read'] is False and s['dev_tasks_touched']==0,r"
           docker rm -f ple-egress; docker network rm ple-serve-net ple-egress-net || true
 
       - name: Dummy synthetic results (non-dev, denominator 5)
@@ -329,7 +329,7 @@ jobs:
         env:
           PLE_MODE: ${{ inputs.mode }}
           PLE_TASKS: ${{ inputs.tasks }}
-          PLE_PREREG_SHA256: "461e69982e0f6e83b7a9d62cf7281268c35cf7ddfc8f97ce2ae4fc477f60722c"
+          PLE_PREREG_SHA256: "e4a6de0ac0b641b923e2530a508d14c6d0a93dda45b7e9578a5d521e0a5f9325"
           PLE_RUNNER_IMAGE: "${{ runner.os }}-${{ runner.arch }} ImageOS=${{ env.ImageOS }} ImageVersion=${{ env.ImageVersion }}"
         run: |
           set -euxo pipefail

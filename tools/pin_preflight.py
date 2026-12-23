@@ -178,8 +178,16 @@ def verify_workflow(text: str, m: dict) -> list[str]:
     # cap-drop ALL strips root DAC_OVERRIDE: client must run as the
     # runner uid:gid or it cannot write the runner-owned receipt.
     need('--user "$(id -u):$(id -g)"', "through_proxy_receipt_user")
-    if (m.get("hard_caps") or {}).get("canary_batch_max_model_calls") != 1800 or \
-            (m.get("hard_caps") or {}).get("canary_batch_max_tokens") != 30000000 or \
+    # Cloud-metadata denial, direct + through-proxy (Gemini pre-Trial-1).
+    if eg.get("metadata_targets") != [
+            ["169.254.169.254", 80],
+            ["metadata.google.internal", 80],
+            ["fd00:ec2::254", 80]] or \
+            eg.get("metadata_denied_required") is not True:
+        problems.append("pin_mismatch:metadata_targets")
+    need("metadata_denied", "metadata_assert_in_workflow")
+    if (m.get("hard_caps") or {}).get("canary_batch_max_model_calls") != 900 or \
+            (m.get("hard_caps") or {}).get("canary_batch_max_tokens") != 15000000 or \
             (m.get("hard_caps") or {}).get("dollar_envelope_usd_eval_free") != 0 or \
             (m.get("hard_caps") or {}).get("scope") != "per_task_and_batch":
         problems.append("pin_mismatch:hard_cap_batch_scope")
@@ -520,18 +528,24 @@ CANARY_ALLOWLIST = ("generativelanguage.googleapis.com:443",)
 THROUGH_PROXY_NEGATIVE = (("pypi.org", 443),
                           ("files.pythonhosted.org", 443),
                           ("example.com", 443))
+METADATA_TARGETS = (("169.254.169.254", 80),
+                    ("metadata.google.internal", 80),
+                    ("fd00:ec2::254", 80))
 
 
-def _connect_status(proxy_host, proxy_port, host, port,
-                    timeout=10.0):
-    """One HTTP CONNECT via proxy; return status int or None.
-    Closes immediately on 200 (before TLS): no key/model call."""
+def _authority(host, port):
+    return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
+
+
+def _proxy_status(proxy_host, proxy_port, request: bytes,
+                  timeout=10.0):
+    """One request via proxy; return status int or None. Closes
+    immediately: no TLS, no key, no model call, no payload read."""
     import socket
     try:
         with socket.create_connection((proxy_host, proxy_port),
                                       timeout=timeout) as sk:
-            sk.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\n"
-                       f"Host: {host}:{port}\r\n\r\n".encode())
+            sk.sendall(request)
             data = b""
             while b"\r\n\r\n" not in data and len(data) < 8192:
                 chunk = sk.recv(4096)
@@ -544,13 +558,34 @@ def _connect_status(proxy_host, proxy_port, host, port,
         return None
 
 
+def _connect_status(proxy_host, proxy_port, host, port,
+                    timeout=10.0):
+    auth = _authority(host, port)
+    return _proxy_status(
+        proxy_host, proxy_port,
+        f"CONNECT {auth} HTTP/1.1\r\nHost: {auth}\r\n\r\n".encode(),
+        timeout)
+
+
+def _absolute_uri_status(proxy_host, proxy_port, host, port,
+                         timeout=10.0):
+    auth = _authority(host, port)
+    return _proxy_status(
+        proxy_host, proxy_port,
+        f"GET http://{auth}/ HTTP/1.1\r\nHost: {auth}\r\n"
+        f"Connection: close\r\n\r\n".encode(), timeout)
+
+
 def through_proxy_probe(proxy_host="egress", proxy_port=3128,
                         timeout=10.0) -> dict:
     """Through-proxy denial, exact eval-free canary config:
     kit egress.py --allow generativelanguage.googleapis.com:443
     --except '' ; client on internal net, proxy http://egress:3128.
     Negative CONNECTs must 403; allowed host must 200 (then close,
-    no TLS/key/model). Direct socket to pypi must also fail."""
+    no TLS/key/model). Direct socket to pypi must also fail.
+    Cloud metadata (169.254.169.254, metadata.google.internal,
+    fd00:ec2::254) must be denied BOTH through-proxy (CONNECT and
+    absolute-URI GET, 403) and direct (socket connect fails)."""
     import socket
     neg = []
     for host, port in THROUGH_PROXY_NEGATIVE:
@@ -558,6 +593,26 @@ def through_proxy_probe(proxy_host="egress", proxy_port=3128,
                              timeout)
         neg.append({"host": host, "port": port, "status": st,
                     "denied": st == 403})
+    meta = []
+    for host, port in METADATA_TARGETS:
+        cst = _connect_status(proxy_host, proxy_port, host, port,
+                              timeout)
+        ast = _absolute_uri_status(proxy_host, proxy_port, host,
+                                   port, timeout)
+        direct_blocked, derr = True, None
+        try:
+            with socket.create_connection((host, port), timeout=2):
+                direct_blocked = False
+        except Exception as e:
+            derr = type(e).__name__
+        meta.append({"host": host, "port": port,
+                     "proxy_connect_status": cst,
+                     "proxy_absolute_uri_status": ast,
+                     "proxy_denied": cst == 403 and ast == 403,
+                     "direct_blocked": direct_blocked,
+                     "direct_error": derr})
+    metadata_denied = all(r["proxy_denied"] and r["direct_blocked"]
+                          for r in meta)
     pos = _connect_status(proxy_host, proxy_port,
                           "generativelanguage.googleapis.com", 443,
                           timeout)
@@ -569,12 +624,19 @@ def through_proxy_probe(proxy_host="egress", proxy_port=3128,
     except Exception:
         pass
     denied = all(r["denied"] for r in neg)
-    ok = denied and pos == 200 and direct_blocked
+    ok = denied and pos == 200 and direct_blocked and metadata_denied
     return {"ok": ok, "egress_policy": "proxy_llm_allowlist_only",
             "through_proxy_denied": denied,
             "negative_targets": neg,
             "targets_denied": sum(r["denied"] for r in neg),
             "targets_total": len(neg),
+            "metadata_targets": meta,
+            "metadata_denied": metadata_denied,
+            "metadata_proxy_denied": sum(r["proxy_denied"]
+                                         for r in meta),
+            "metadata_direct_blocked": sum(r["direct_blocked"]
+                                           for r in meta),
+            "metadata_total": len(meta),
             "positive_target": "generativelanguage.googleapis.com:443",
             "positive_connect_status": pos,
             "allowlist_exact": list(CANARY_ALLOWLIST),
