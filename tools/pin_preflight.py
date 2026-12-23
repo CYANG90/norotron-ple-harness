@@ -30,6 +30,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
@@ -748,33 +749,99 @@ def evaluate_breaker(events: list[dict], *, now: float,
     return {"trip": False, "reason": None, "events": len(events)}
 
 
+def matching_pids(pattern: str, *, proc_root: str | Path = "/proc",
+                  self_pid: int | None = None,
+                  exclude: tuple[str, ...] = ("pin_preflight.py",)) -> list[int]:
+    """Return PIDs whose /proc/<pid>/cmdline contains `pattern`.
+
+    Excludes `self_pid` (defaults to current PID) and any process whose
+    cmdline contains an entry from `exclude` (defaults to
+    `("pin_preflight.py",)`), preventing the heartbeat writer and breaker
+    watcher from matching themselves or each other.
+    """
+    if not pattern:
+        return []
+    me = os.getpid() if self_pid is None else self_pid
+    root = Path(proc_root)
+    if not root.is_dir():
+        return []
+    pids: list[int] = []
+    for entry in root.iterdir():
+        name = entry.name
+        if not name.isdigit():
+            continue
+        pid = int(name)
+        if pid == me:
+            continue
+        try:
+            raw = (entry / "cmdline").read_bytes()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        cmd = raw.replace(b"\x00", b" ").decode("utf-8", "replace").strip()
+        if not cmd:
+            continue
+        if any(ex and ex in cmd for ex in exclude):
+            continue
+        if pattern in cmd:
+            pids.append(pid)
+    return sorted(pids)
+
+
+def kill_matching_pids(pattern: str, *, proc_root: str | Path = "/proc",
+                       self_pid: int | None = None,
+                       exclude: tuple[str, ...] = ("pin_preflight.py",),
+                       sig: int = signal.SIGTERM,
+                       kill_fn=None) -> list[int]:
+    """Send `sig` to PIDs matched by `matching_pids` (no `pkill -f`)."""
+    sender = os.kill if kill_fn is None else kill_fn
+    killed: list[int] = []
+    for pid in matching_pids(pattern, proc_root=proc_root,
+                             self_pid=self_pid, exclude=exclude):
+        try:
+            sender(pid, sig)
+            killed.append(pid)
+        except (ProcessLookupError, PermissionError):
+            pass
+    return killed
+
+
 def watch_progress(path: str, *, seconds: float = 3600,
                    poll: float = 15.0, kill_pattern: str = "",
-                   no_progress_minutes: float = 10) -> dict:
+                   no_progress_minutes: float = 10,
+                   proc_root: str | Path = "/proc",
+                   self_pid: int | None = None,
+                   kill_fn=None,
+                   now_fn=None,
+                   sleep_fn=None) -> dict:
     """Background watcher: trip file + optional kill on breaker trip."""
-    start = time.time()
+    clock = time.time if now_fn is None else now_fn
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    start = clock()
     trip_path = Path(path + ".trip")
-    while time.time() - start < seconds:
+    while clock() - start < seconds:
         events = []
         p = Path(path)
         if p.is_file():
-            for line in p.read_text().splitlines():
+            for line in p.read_text(encoding="utf-8").splitlines():
                 try:
                     events.append(json.loads(line))
                 except Exception:
                     pass
         decision = evaluate_breaker(
-            events, now=time.time(), start=start,
+            events, now=clock(), start=start,
             no_progress_minutes=no_progress_minutes)
         if decision["trip"]:
             print("BREAKER_TRIP " + json.dumps(decision, sort_keys=True),
                   flush=True)
-            trip_path.write_text(json.dumps(decision) + "\n")
+            trip_path.write_text(json.dumps(decision) + "\n",
+                                 encoding="utf-8")
             if kill_pattern:
-                subprocess.run(["pkill", "-f", kill_pattern],
-                               capture_output=True)
+                kill_matching_pids(kill_pattern, proc_root=proc_root,
+                                   self_pid=self_pid, kill_fn=kill_fn)
             return decision
-        time.sleep(poll)
+        sleeper(poll)
     return {"trip": False, "reason": None, "events": 0}
 
 
@@ -792,21 +859,25 @@ def heartbeat_once(path: str, *, phase: str = "eval",
 
 def heartbeat_loop(path: str, *, interval: float = 60.0,
                    pattern: str = "eval/run.py",
-                   seconds: float = 3600.0) -> int:
-    """Emit heartbeat every `interval`s while eval process alive.
-    Interval must be <=120s (preflight-bound) so the 10m breaker
+                   seconds: float = 3600.0,
+                   proc_root: str | Path = "/proc",
+                   self_pid: int | None = None,
+                   now_fn=None,
+                   sleep_fn=None) -> int:
+    """Emit heartbeat every `interval`s while matching eval PID alive.
+    Interval must be in (0, 120] (preflight-bound) so the 10m breaker
     only trips on a genuinely dead/stalled eval, never on a
     healthy long model stretch. Bounded by per-task 60m ceiling."""
-    if interval > 120:
-        raise ValueError("heartbeat interval >120s")
-    start = time.time(); n = 0
-    while time.time() - start < seconds:
-        alive = subprocess.run(["pgrep", "-f", pattern],
-                               capture_output=True).returncode == 0
-        if alive:
-            heartbeat_once(path); n += 1
+    if interval <= 0 or interval > 120:
+        raise ValueError("heartbeat interval must be in (0, 120]")
+    clock = time.time if now_fn is None else now_fn
+    sleeper = time.sleep if sleep_fn is None else sleep_fn
+    start = clock(); n = 0
+    while clock() - start < seconds:
+        if matching_pids(pattern, proc_root=proc_root, self_pid=self_pid):
+            heartbeat_once(path, now=clock()); n += 1
             print(f"heartbeat {n} {path}", flush=True)
-        time.sleep(interval)
+        sleeper(interval)
     return n
 
 
