@@ -98,6 +98,10 @@ def deliverable_paths(text,workdir):
     wd=(workdir or "/").rstrip("/") or "/"; out=[]
     for raw in _PATH_RE.findall(text or ""):
         p=_clean_path(raw)
+        if p.endswith("/"):  # deliverable folder, e.g. /app/files/submission/
+            if wd!="/" and not p.startswith(wd+"/"): continue
+            if p not in out: out.append(p)
+            continue
         if "." not in p.rsplit("/",1)[-1]: continue
         if wd!="/" and not (p==wd or p.startswith(wd+"/")): continue
         if p not in out: out.append(p)
@@ -129,10 +133,21 @@ def files_gaps(task,plan,workdir,sizes,before=None):
     gaps=[]
     for p in wanted:
         if p in nonempty: continue
+        if any(q.startswith(p.rstrip("/")+"/") for q in nonempty): continue
         if any(q.startswith(p.rsplit(".",1)[0]+"/") for q in nonempty): continue
         gaps.append(f"deliverable file missing or empty: {p} "
                     "(grader reads files at exact paths, not final_message; "
                     "write it there and verify non-empty with ls -la / test -s)")
+    # Unchanged pre-existing files named in task/plan are usually INPUTS:
+    # exporter captures only created/modified files under deliverables, so
+    # "wanted exists" alone still yields 0 artifacts (mep-routing failure).
+    def _under(q,p):
+        return q==p or q.startswith(p.rstrip("/")+"/") or q.startswith(p.rsplit(".",1)[0]+"/")
+    if wanted and not any(_under(q,p) for q in created for p in wanted):
+        gaps.append("no deliverable file was created or modified: write "
+                    "every deliverable to its exact path (files/...) and "
+                    "verify non-empty with ls -la / test -s; unchanged "
+                    "input files do not count as artifacts")
     if not wanted and not created:
         gaps.append("no deliverable files written: write every deliverable "
                     "to its exact path (files/...) and verify non-empty "

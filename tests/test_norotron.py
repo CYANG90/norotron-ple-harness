@@ -80,6 +80,16 @@ def test_files_guard():
     assert files_gaps("do the task","","/app",{"/app/out.md":5},{})==[]
     # unchanged input alone does not count as created
     assert files_gaps("do it","","/app",{"/app/in.csv":5},{"/app/in.csv":5})
+    # mep-routing regression: named paths are unchanged INPUTS, worker
+    # wrote nothing -> gap (exporter captures created/modified only)
+    t2="Use /app/files/input.csv and /app/files/spec.md to route it."
+    sz={"/app/files/input.csv":50,"/app/files/spec.md":60}
+    assert any("created or modified" in g for g in files_gaps(t2,"","/app",sz,dict(sz)))
+    # modified deliverable counts
+    assert files_gaps(t2,"","/app",{**sz,"/app/files/spec.md":61},dict(sz))==[]
+    # deliverable folder named, nothing under it -> gap
+    assert files_gaps("Put it in /app/files/submission/ please","","/app",sz,dict(sz))
+    assert deliverable_paths("in /app/files/submission/ done","/app")==["/app/files/submission/"]
     c=salvage_file_content("key result 42","/app/files/memo.md")
     assert "SALVAGE" in c and "key result 42" in c and len(c)>50
 

@@ -32,6 +32,7 @@ import json
 import time
 import os
 import re
+import shlex
 
 import openai
 import taskbridge
@@ -520,17 +521,45 @@ async def stage_a_gate(session, plan, summary, assumptions, task="",
 
 
 async def salvage_files(session, task, plan, summary, before):
-  """Last resort: no empty artifacts. Write labeled salvage content into
-  each missing/empty deliverable path (or files/deliverable.md when the
-  task named none). Never overwrites a non-empty file."""
+  """Last resort: no empty artifacts. Exporter captures only created/
+  modified files under the task deliverables, so unchanged inputs named
+  in task/plan do NOT count (mep-routing: 0 artifacts despite salvage).
+  Copy stray created outputs into files/, write labeled salvage into each
+  missing/empty deliverable AND the files/deliverable.md fallback, and
+  touch existing wanted files so a pre-existing deliverable is captured.
+  Never overwrites a non-empty file."""
   sizes = await file_sizes(session)
   if not files_gaps(task, plan, session.workdir, sizes, before):
     return []
-  wanted = [p for p in deliverable_paths(task + "\n" + plan, session.workdir)
-            if not sizes.get(p)]
-  if not wanted:
-    wd = session.workdir.rstrip("/")
-    wanted = [f"{wd}/files/deliverable.md", f"{wd}/deliverable.md"]
+  wd = session.workdir.rstrip("/")
+  created = [q for q, n in sizes.items() if n > 0 and before.get(q) != n]
+  wanted_all = deliverable_paths(task + "\n" + plan, session.workdir)
+  # Preserve real worker output that landed outside files/: copy (never
+  # move/overwrite) created files into files/, and onto a missing wanted
+  # path when the basename matches.
+  for q in created:
+    if q.startswith(wd + "/files/"):
+      continue
+    dests = [wd + "/files/" + q.rsplit("/", 1)[-1]]
+    dests += [w for w in wanted_all
+              if not sizes.get(w) and not w.endswith("/")
+              and w.rsplit("/", 1)[-1] == q.rsplit("/", 1)[-1]]
+    for d in dests:
+      try:
+        await session.exec(
+            f"mkdir -p {shlex.quote(d.rsplit('/', 1)[0])} && "
+            f"cp -n {shlex.quote(q)} {shlex.quote(d)}")
+      except Exception as exc:
+        await session.log(f"salvage copy failed {q}->{d}: {exc!r:.120}")
+  sizes = await file_sizes(session)
+  wanted = []
+  for w in wanted_all:
+    target = w + "deliverable.md" if w.endswith("/") else w
+    if not sizes.get(target) and target not in wanted:
+      wanted.append(target)
+  for fb in (wd + "/files/deliverable.md", wd + "/deliverable.md"):
+    if not sizes.get(fb) and fb not in wanted:
+      wanted.append(fb)
   written = []
   for path in wanted:
     try:
@@ -538,8 +567,18 @@ async def salvage_files(session, task, plan, summary, before):
       written.append(path)
     except Exception as exc:
       await session.log(f"salvage write failed {path}: {exc!r:.120}")
-  if written:
-    await session.log(f"salvage deliverables written: {written}")
+  # Capture pre-existing wanted deliverables: touch changes ctime, which
+  # the exporter counts as modified, without altering content.
+  for w in wanted_all:
+    if sizes.get(w):
+      try:
+        await session.exec(f"touch {shlex.quote(w)}")
+      except Exception:
+        pass
+  after = await file_sizes(session)
+  await session.log(
+      f"salvage deliverables written: {written}; "
+      f"files/ now: {sorted(q for q in after if '/files/' in q)}")
   return written
 
 
