@@ -155,6 +155,12 @@ def verify_workflow(text: str, m: dict) -> list[str]:
     if m.get("breaker"):
         need("--watch-progress", "breaker_watcher")
         need("timeout-minutes: 65", "per_task_step_timeout")
+        hb = (m.get("breaker") or {}).get("heartbeat") or {}
+        if hb.get("interval_seconds", 999) > 120 or \
+                hb.get("writer") != "tools/pin_preflight.py --heartbeat-progress":
+            problems.append("pin_mismatch:heartbeat_writer")
+        need("--heartbeat-progress", "heartbeat_writer_in_workflow")
+        need("--heartbeat-seconds 60", "heartbeat_interval_60")
     # Gemini 4 conditions: proxy allowlist egress + hard caps +
     # breaker semantics + prereg/attempt binding (manifest-internal
     # consistency, so editing one surface without the others aborts).
@@ -761,6 +767,8 @@ def watch_progress(path: str, *, seconds: float = 3600,
             events, now=time.time(), start=start,
             no_progress_minutes=no_progress_minutes)
         if decision["trip"]:
+            print("BREAKER_TRIP " + json.dumps(decision, sort_keys=True),
+                  flush=True)
             trip_path.write_text(json.dumps(decision) + "\n")
             if kill_pattern:
                 subprocess.run(["pkill", "-f", kill_pattern],
@@ -768,6 +776,38 @@ def watch_progress(path: str, *, seconds: float = 3600,
             return decision
         time.sleep(poll)
     return {"trip": False, "reason": None, "events": 0}
+
+
+def heartbeat_once(path: str, *, phase: str = "eval",
+                   now: float | None = None) -> dict:
+    """Append one progress heartbeat event (JSONL). Root fix for
+    run #30: breaker watched ple-progress.jsonl but nothing wrote
+    it, so a healthy long eval was killed at 10m no-progress."""
+    ev = {"kind": "progress", "ts": time.time() if now is None else now,
+          "phase": phase}
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(ev) + "\n")
+    return ev
+
+
+def heartbeat_loop(path: str, *, interval: float = 60.0,
+                   pattern: str = "eval/run.py",
+                   seconds: float = 3600.0) -> int:
+    """Emit heartbeat every `interval`s while eval process alive.
+    Interval must be <=120s (preflight-bound) so the 10m breaker
+    only trips on a genuinely dead/stalled eval, never on a
+    healthy long model stretch. Bounded by per-task 60m ceiling."""
+    if interval > 120:
+        raise ValueError("heartbeat interval >120s")
+    start = time.time(); n = 0
+    while time.time() - start < seconds:
+        alive = subprocess.run(["pgrep", "-f", pattern],
+                               capture_output=True).returncode == 0
+        if alive:
+            heartbeat_once(path); n += 1
+            print(f"heartbeat {n} {path}", flush=True)
+        time.sleep(interval)
+    return n
 
 
 LIVE_MISMATCH_CLASSES = ("runner-image", "uv-checksum",
@@ -913,11 +953,21 @@ def main(argv=None):
                     help="breaker watcher: progress JSONL path")
     ap.add_argument("--watch-seconds", type=float, default=3600.0)
     ap.add_argument("--kill-pattern", default="")
+    ap.add_argument("--heartbeat-progress", default="",
+                    help="heartbeat writer: progress JSONL path")
+    ap.add_argument("--heartbeat-seconds", type=float, default=60.0)
+    ap.add_argument("--heartbeat-pattern", default="eval/run.py")
     ap.add_argument("--proxy-host", default="egress")
     ap.add_argument("--proxy-port", type=int, default=3128)
     ap.add_argument("--tamper-out", default="",
                     help="mismatch-live: write tampered copies here")
     args = ap.parse_args(argv)
+    if args.heartbeat_progress:
+        print(heartbeat_loop(args.heartbeat_progress,
+                             interval=args.heartbeat_seconds,
+                             pattern=args.heartbeat_pattern,
+                             seconds=args.watch_seconds))
+        return 0
     if args.watch_progress:
         print(json.dumps(watch_progress(
             args.watch_progress, seconds=args.watch_seconds,
