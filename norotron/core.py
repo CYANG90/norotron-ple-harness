@@ -13,10 +13,43 @@ class Ledger:
     def add(self,value,unit,source,formula): self.rows.append(dict(value=value,unit=unit,source=source,formula=formula)); return len(self.rows)
     def audit(self): return [r for r in self.rows if not r["source"] or not r["formula"]]
 class LoopGuard:
+    """Identical action+target+state repeats; state change resets allowance."""
     def __init__(self,limit=3): self.seen={}; self.limit=limit
     def check(self,action,target,state):
         k=(action,target,hashlib.sha256(str(state).encode()).hexdigest()[:12])
         self.seen[k]=self.seen.get(k,0)+1; return self.seen[k]<=self.limit
+class SpeedGuard:
+    """Turn/tool loop breaker for one agent phase (B2 65m timeout fix).
+
+    Blocks the 3rd identical tool call (same name+args), wraps up after
+    max_turns model turns, 3 consecutive tool errors, or 2 loop strikes.
+    Pure/deterministic: unit-testable without a model."""
+    def __init__(self,max_turns=60,identical_limit=2,error_limit=3,strike_limit=2):
+        self.max_turns=max_turns; self.identical_limit=identical_limit
+        self.error_limit=error_limit; self.strike_limit=strike_limit
+        self.turns=0; self.seen={}; self.errors=0; self.strikes=0
+    def turn(self):
+        self.turns+=1; return self.turns<=self.max_turns
+    def allow_tool(self,name,args):
+        k=(name,hashlib.sha256(str(args).encode()).hexdigest()[:16])
+        self.seen[k]=self.seen.get(k,0)+1
+        if self.seen[k]>self.identical_limit:
+            self.strikes+=1; return False
+        return True
+    def record_result(self,content):
+        c=str(content).lower()
+        if c.startswith("error") or "exit code 1\n" in c or "traceback" in c:
+            self.errors+=1
+        else:
+            self.errors=0
+        return self.errors<self.error_limit
+    @property
+    def exhausted(self):
+        return (self.turns>=self.max_turns or self.errors>=self.error_limit
+                or self.strikes>=self.strike_limit)
+    def summary(self):
+        return dict(turns=self.turns,max_turns=self.max_turns,
+                    errors=self.errors,strikes=self.strikes)
 class CostGovernor:
     """Single declared model Stage2: govern effort/tokens/rounds, escalate on verifier fail.
     15% reserve is kept for final verification (Gemini fix); a declared model,

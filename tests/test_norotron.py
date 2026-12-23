@@ -40,5 +40,21 @@ def test_gemini_integration():
     assert darcy_pressure_drop_pa(.02,10,.1,1000,2)[0]==4000
     assert duct_velocity_ms(2,.5)[0]==4
 
+def test_speed_guard():
+    g=SpeedGuard(max_turns=3)
+    assert g.allow_tool("bash",'{"command":"ls"}')
+    assert g.allow_tool("bash",'{"command":"ls"}')
+    assert not g.allow_tool("bash",'{"command":"ls"}')  # 3rd identical blocked
+    assert g.allow_tool("bash",'{"command":"pwd"}')  # new approach allowed
+    assert not g.allow_tool("bash",'{"command":"ls"}')  # 2nd strike
+    assert g.exhausted
+    e=SpeedGuard()
+    assert e.record_result("error: x") and e.record_result("error: y")
+    assert not e.record_result("error: z") and e.exhausted
+    t=SpeedGuard(max_turns=2); t.turn(); assert not t.exhausted
+    t.turn(); assert t.exhausted
+    ok=SpeedGuard(); ok.record_result("error: x"); ok.record_result("exit code 0\nfine")
+    assert ok.errors==0 and not ok.exhausted
+
 if __name__=="__main__":
-    test_units();test_electrical();test_mechanical();test_core();test_gemini_integration();print("ALL TESTS OK")
+    test_units();test_electrical();test_mechanical();test_core();test_gemini_integration();test_speed_guard();print("ALL TESTS OK")

@@ -29,11 +29,13 @@ not to modify any files.
 
 import asyncio
 import json
+import time
 import os
 import re
 
 import openai
 import taskbridge
+from norotron.core import SpeedGuard
 from norotron.gemini_fixes import (
     AssumptionLogger,
     SingleModelCostGovernor,
@@ -71,7 +73,8 @@ CUT_KEEP = 1000  # characters a tool result keeps once the context is full
 # stops
 MAX_NUDGES = 3
 # lower it for a small context window
-MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
+MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "12000"))
+MODEL_CALL_TIMEOUT_SEC = float(os.environ.get("MODEL_CALL_TIMEOUT_SEC", "420"))
 # Claude caches a prompt prefix only when marked with cache_control. Each call
 # marks the system prompt and the latest message (using 2 of Claude's 4 cache
 # breakpoints) so each turn reads the prior conversation from cache. Other
@@ -92,7 +95,7 @@ MAX_FIX_ROUNDS = 2
 # calls are non-streaming, a max-effort response can take over 15 minutes
 # before any bytes arrive, so the timeout matches the egress proxy's 30-minute
 # idle limit.
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+client = openai.AsyncOpenAI(max_retries=2, timeout=MODEL_CALL_TIMEOUT_SEC)
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
 access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. \
@@ -333,7 +336,8 @@ def conversation(system, session, prompt):
 
 
 async def agent(session, messages, tools, until, final=False, governor=None,
-                escalate=False, final_verify=False):
+                escalate=False, final_verify=False, max_turns=60,
+                phase_deadline=None):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
@@ -353,24 +357,29 @@ async def agent(session, messages, tools, until, final=False, governor=None,
   """
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  guard = SpeedGuard(max_turns=max_turns)
   while True:
+    guard.turn()
     left = session.time_left()  # None when the task has no time limit
     # Single-model cost governor: token/call budget with a reserve kept for
     # final verification; escalate effort only after a verifier failure.
     tier = (governor.tier(verifier_failed=escalate, final_verify=final_verify)
             if governor else "standard")
-    wrap_up = (left is not None and left < until) or tier == "wrap_up"
+    wrap_up = ((left is not None and left < until) or tier == "wrap_up"
+               or guard.exhausted
+               or (phase_deadline is not None
+                   and time.monotonic() >= phase_deadline))
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
     # A call still running when the wrap-up starts is stopped. The wrap-up call
     # itself gets at most WRAP_UP_SEC and stops at the time limit; if it takes
     # longer, the step returns head, its answer so far.
-    if left is None:
-      timeout = None
-    elif wrap_up:
-      timeout = min(WRAP_UP_SEC, left)
+    if wrap_up:
+      timeout = min(WRAP_UP_SEC, left) if left is not None else WRAP_UP_SEC
+    elif left is None:
+      timeout = MODEL_CALL_TIMEOUT_SEC
     else:
-      timeout = left - until
+      timeout = min(MODEL_CALL_TIMEOUT_SEC, left - until)
     try:
       reply = await asyncio.wait_for(
           client.chat.completions.create(
@@ -440,7 +449,14 @@ async def agent(session, messages, tools, until, final=False, governor=None,
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      if not guard.allow_tool(call["function"]["name"],
+                              call["function"]["arguments"]):
+        content = ("error: loop guard blocked identical repeated tool call; "
+                   "change approach or finish with current deliverables")
+        await session.log(f"speed guard: {guard.summary()}")
+      else:
+        content = await run_tool(session, call["function"])
+      guard.record_result(content)
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -520,6 +536,14 @@ async def solve(session):
     return left is None or left - wrap_up >= MIN_STEP_SEC
 
   task = session.instruction
+  started = time.monotonic()
+  # Eval-free lite model: 55m wall budget inside the 65m workflow cap.
+  # Sponsored/Stage-2 model keeps the full task clock unless env overrides.
+  budget = float(os.environ.get(
+      "TASK_BUDGET_SEC",
+      "3300" if "flash-lite" in MODEL.lower() else str(total or 3300)))
+  if total is not None:
+    budget = min(budget, total)
   governor = SingleModelCostGovernor(
       MODEL,
       budget_usd=float(os.environ.get("TOKEN_BUDGET", "5000000")),
@@ -538,13 +562,15 @@ async def solve(session):
       conversation(PLANNER, session, task),
       READ_ONLY,
       until(1 - PLAN_SHARE),
-      governor=governor,
+      governor=governor, max_turns=15,
+      phase_deadline=started + budget * 0.12,
   )
   extract_assumptions(plan, assumptions)
   await session.log(f"plan: {plan[:1000]}")
   work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
   summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True,
-                        governor=governor)
+                        governor=governor, max_turns=60,
+                        phase_deadline=started + budget * 0.70)
   extract_assumptions(summary, assumptions)
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
@@ -566,7 +592,8 @@ async def solve(session):
           READ_ONLY,
           until(CHECK_SHARE / 2),
           governor=governor,
-          final_verify=True,
+          final_verify=True, max_turns=20,
+          phase_deadline=started + budget * 0.88,
       )
     await session.log(f"verifier: {verdict[:1000]}")
     # PASS alone in any letter case (Markdown emphasis and a full stop aside),
@@ -585,7 +612,8 @@ async def solve(session):
     })
     summary = (
         await agent(session, work, TOOLS, WRAP_UP_SEC, final=True,
-                    governor=governor, escalate=True) or summary
+                    governor=governor, escalate=True, max_turns=30,
+                    phase_deadline=started + budget * 0.97) or summary
     )
     extract_assumptions(summary, assumptions)
   await session.log(f"governor: {governor.summary()}")
