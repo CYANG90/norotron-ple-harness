@@ -39,7 +39,8 @@ from pathlib import Path
 SWEEP_MODES = ("mismatch-probe", "dummy-subprocess",
                "denominator-suite", "quarantine-probe",
                "realistic-control", "mismatch-live", "oci-control",
-               "oci-realistic", "proxy-egress-test")
+               "oci-realistic", "proxy-egress-test",
+               "through-proxy-egress-test")
 NON_DEV_MODES = ("preflight-only", "dummy-receipt", "validate-build") \
     + SWEEP_MODES
 # Five mismatch classes (Gemini Gate-b). Probes mutate an in-memory
@@ -163,6 +164,22 @@ def verify_workflow(text: str, m: dict) -> list[str]:
             eg.get("direct_egress_allowed") is not False:
         problems.append("pin_mismatch:egress_policy")
     need("--mode proxy-egress-test", "proxy_egress_test_mode")
+    # Through-proxy: exact eval-free canary config replica.
+    if eg.get("allowlist_exact") != \
+            ["generativelanguage.googleapis.com:443"] or \
+            eg.get("exceptions") != []:
+        problems.append("pin_mismatch:egress_allowlist_exact")
+    need("--mode through-proxy-egress-test", "through_proxy_mode")
+    need("--allow generativelanguage.googleapis.com:443",
+         "through_proxy_allow")
+    need('egress.py:/egress.py:ro', "through_proxy_kit_egress")
+    need("--network ple-serve-net", "through_proxy_internal_net")
+    need("HTTPS_PROXY=http://egress:3128", "through_proxy_env")
+    if (m.get("hard_caps") or {}).get("canary_batch_max_model_calls") != 1800 or \
+            (m.get("hard_caps") or {}).get("canary_batch_max_tokens") != 30000000 or \
+            (m.get("hard_caps") or {}).get("dollar_envelope_usd_eval_free") != 0 or \
+            (m.get("hard_caps") or {}).get("scope") != "per_task_and_batch":
+        problems.append("pin_mismatch:hard_cap_batch_scope")
     need("proxy_llm_allowlist_only", "egress_stamp_in_workflow")
     hc = m.get("hard_caps") or {}
     for k in ("max_model_calls_per_task", "max_tokens_per_task",
@@ -496,6 +513,73 @@ def egress_probe(targets=EGRESS_NEGATIVE_TARGETS,
             "turns_executed": 0, "model_api_calls": 0,
             "secrets_read": False, "dev_tasks_touched": 0}
 
+CANARY_ALLOWLIST = ("generativelanguage.googleapis.com:443",)
+THROUGH_PROXY_NEGATIVE = (("pypi.org", 443),
+                          ("files.pythonhosted.org", 443),
+                          ("example.com", 443))
+
+
+def _connect_status(proxy_host, proxy_port, host, port,
+                    timeout=10.0):
+    """One HTTP CONNECT via proxy; return status int or None.
+    Closes immediately on 200 (before TLS): no key/model call."""
+    import socket
+    try:
+        with socket.create_connection((proxy_host, proxy_port),
+                                      timeout=timeout) as sk:
+            sk.sendall(f"CONNECT {host}:{port} HTTP/1.1\r\n"
+                       f"Host: {host}:{port}\r\n\r\n".encode())
+            data = b""
+            while b"\r\n\r\n" not in data and len(data) < 8192:
+                chunk = sk.recv(4096)
+                if not chunk:
+                    break
+                data += chunk
+        parts = data.split(b" ", 2)
+        return int(parts[1]) if len(parts) > 1 else None
+    except Exception:
+        return None
+
+
+def through_proxy_probe(proxy_host="egress", proxy_port=3128,
+                        timeout=10.0) -> dict:
+    """Through-proxy denial, exact eval-free canary config:
+    kit egress.py --allow generativelanguage.googleapis.com:443
+    --except '' ; client on internal net, proxy http://egress:3128.
+    Negative CONNECTs must 403; allowed host must 200 (then close,
+    no TLS/key/model). Direct socket to pypi must also fail."""
+    import socket
+    neg = []
+    for host, port in THROUGH_PROXY_NEGATIVE:
+        st = _connect_status(proxy_host, proxy_port, host, port,
+                             timeout)
+        neg.append({"host": host, "port": port, "status": st,
+                    "denied": st == 403})
+    pos = _connect_status(proxy_host, proxy_port,
+                          "generativelanguage.googleapis.com", 443,
+                          timeout)
+    direct_blocked = True
+    try:
+        with socket.create_connection(("pypi.org", 443),
+                                      timeout=3):
+            direct_blocked = False
+    except Exception:
+        pass
+    denied = all(r["denied"] for r in neg)
+    ok = denied and pos == 200 and direct_blocked
+    return {"ok": ok, "egress_policy": "proxy_llm_allowlist_only",
+            "through_proxy_denied": denied,
+            "negative_targets": neg,
+            "targets_denied": sum(r["denied"] for r in neg),
+            "targets_total": len(neg),
+            "positive_target": "generativelanguage.googleapis.com:443",
+            "positive_connect_status": pos,
+            "allowlist_exact": list(CANARY_ALLOWLIST),
+            "exceptions": [], "direct_egress_blocked": direct_blocked,
+            "proxy": f"http://{proxy_host}:{proxy_port}",
+            "turns_executed": 0, "model_api_calls": 0,
+            "secrets_read": False, "dev_tasks_touched": 0}
+
 
 def file_sha256(path: str) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
@@ -752,6 +836,8 @@ def main(argv=None):
                     help="breaker watcher: progress JSONL path")
     ap.add_argument("--watch-seconds", type=float, default=3600.0)
     ap.add_argument("--kill-pattern", default="")
+    ap.add_argument("--proxy-host", default="egress")
+    ap.add_argument("--proxy-port", type=int, default=3128)
     ap.add_argument("--tamper-out", default="",
                     help="mismatch-live: write tampered copies here")
     args = ap.parse_args(argv)
@@ -819,6 +905,15 @@ def main(argv=None):
                                          or {}).get("digest"),
                           "network_policy_declared_by_workflow":
                           "none",
+                          "open_g05_g09_gaps_count": 0})
+        elif args.mode == "through-proxy-egress-test":
+            sweep = through_proxy_probe(args.proxy_host,
+                                        args.proxy_port)
+            sweep.update({"execution": "oci-container-internal-net",
+                          "oci_digest": (manifest.get("oci")
+                                         or {}).get("digest"),
+                          "kit_commit": (manifest.get("kit")
+                                         or {}).get("commit"),
                           "open_g05_g09_gaps_count": 0})
         elif args.mode == "oci-realistic":
             # Same sustained workload, executed inside the pinned
