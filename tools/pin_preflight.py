@@ -186,6 +186,18 @@ def verify_workflow(text: str, m: dict) -> list[str]:
             eg.get("metadata_denied_required") is not True:
         problems.append("pin_mismatch:metadata_targets")
     need("metadata_denied", "metadata_assert_in_workflow")
+    # Harbor CLI must come from the uv.lock venv, exported in-step:
+    # GITHUB_PATH alone does not affect the current step (A1 void
+    # pre-model: harbor() found no CLI). Removing any line aborts.
+    if (m.get("gate_b_controls") or {}).get(
+            "harbor_cli_from_lock") is not True:
+        problems.append("pin_mismatch:harbor_cli_from_lock")
+    need('export HARBOR="$GITHUB_WORKSPACE/.venv/bin/harbor"',
+         "harbor_cli_export")
+    need('export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"',
+         "harbor_cli_path_export")
+    need('test -x "$HARBOR"', "harbor_cli_executable_assert")
+    need("m.version('harbor')=='0.20.0'", "harbor_cli_version_assert")
     if (m.get("hard_caps") or {}).get("canary_batch_max_model_calls") != 900 or \
             (m.get("hard_caps") or {}).get("canary_batch_max_tokens") != 15000000 or \
             (m.get("hard_caps") or {}).get("dollar_envelope_usd_eval_free") != 0 or \

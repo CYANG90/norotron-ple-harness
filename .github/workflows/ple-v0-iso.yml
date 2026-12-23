@@ -140,6 +140,13 @@ jobs:
           set -euxo pipefail
           # locked deps harbor==0.20.0 websockets==15.0.1 openai==3.26.1
           uv sync --frozen --no-install-project --python 3.12
+          # Harbor CLI from uv.lock venv. GITHUB_PATH only affects
+          # LATER steps, so export PATH/HARBOR in-step too (A1 void:
+          # eval/run.py harbor() could not find harbor pre-model).
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          export HARBOR="$GITHUB_WORKSPACE/.venv/bin/harbor"
+          test -x "$HARBOR"
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import importlib.metadata as m,websockets; assert m.version('harbor')=='0.20.0', m.version('harbor'); assert m.version('websockets')=='15.0.1'"
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           cd ple-kit && uv run python -m kit check "$HARNESS" --no-smoke || true
 
@@ -152,6 +159,13 @@ jobs:
           set -euxo pipefail
           # locked deps harbor==0.20.0 websockets==15.0.1 openai==3.26.1
           uv sync --frozen --no-install-project --python 3.12
+          # Harbor CLI from uv.lock venv. GITHUB_PATH only affects
+          # LATER steps, so export PATH/HARBOR in-step too (A1 void:
+          # eval/run.py harbor() could not find harbor pre-model).
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          export HARBOR="$GITHUB_WORKSPACE/.venv/bin/harbor"
+          test -x "$HARBOR"
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import importlib.metadata as m,websockets; assert m.version('harbor')=='0.20.0', m.version('harbor'); assert m.version('websockets')=='15.0.1'"
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           cd ple-kit && uv run python -m kit check "$GITHUB_WORKSPACE/$HARNESS" --no-smoke
 
@@ -167,6 +181,13 @@ jobs:
           set -euxo pipefail
           # locked deps harbor==0.20.0 websockets==15.0.1 openai==3.26.1
           uv sync --frozen --no-install-project --python 3.12
+          # Harbor CLI from uv.lock venv. GITHUB_PATH only affects
+          # LATER steps, so export PATH/HARBOR in-step too (A1 void:
+          # eval/run.py harbor() could not find harbor pre-model).
+          export PATH="$GITHUB_WORKSPACE/.venv/bin:$PATH"
+          export HARBOR="$GITHUB_WORKSPACE/.venv/bin/harbor"
+          test -x "$HARBOR"
+          "$GITHUB_WORKSPACE/.venv/bin/python" -c "import importlib.metadata as m,websockets; assert m.version('harbor')=='0.20.0', m.version('harbor'); assert m.version('websockets')=='15.0.1'"
           echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           cd ple-kit
           case "$HARNESS" in /*) ;; *) HARNESS="$GITHUB_WORKSPACE/$HARNESS";; esac
