@@ -7,7 +7,7 @@ on:
       mode:
         description: "preflight-only/dummy-receipt/validate-build = non-dev, no secrets | check | eval = dev"
         type: choice
-        options: [preflight-only, dummy-receipt, validate-build, mismatch-probe, mismatch-live, oci-control, dummy-subprocess, denominator-suite, quarantine-probe, realistic-control, check-free, eval-free, check-proxy, eval-proxy]
+        options: [preflight-only, dummy-receipt, validate-build, mismatch-probe, mismatch-live, oci-control, oci-realistic, dummy-subprocess, denominator-suite, quarantine-probe, realistic-control, check-free, eval-free, check-proxy, eval-proxy]
         default: validate-build
       harness_path:
         description: "Submission dir in this repo (contains submission.yaml)"
@@ -231,6 +231,33 @@ jobs:
       # deliverables never leave the runner; receipt has counts/digests
       # only (no scores). Retention 7d; public artifact = receipt only.
       # Non-dev dummy: synthetic denominator-5 results, no model/dev/secrets.
+      # Gemini Step 5: sustained realistic control INSIDE the pinned
+      # container (not host). 330s CPU/IO/subprocess, --network none
+      # (policy denial, stronger than network_not_used), read-only
+      # rootfs + workspace ro, tmpfs scratch, receipt dir only rw
+      # mount. No secrets/model/dev. Host asserts receipt fields.
+      - name: OCI realistic 330s inside pinned container (network none, read-only)
+        if: inputs.mode == 'oci-realistic'
+        timeout-minutes: 15
+        run: |
+          set -euxo pipefail
+          IMG="docker.io/library/python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+          docker pull "$IMG"
+          docker image inspect "$IMG" --format '{{json .RepoDigests}}' | grep -F "sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+          mkdir -p ple-receipt
+          docker run --rm --network none --read-only \
+            --tmpfs /scratch:rw,noexec,nosuid,size=128m \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$GITHUB_WORKSPACE/ple-receipt:/receipt:rw" \
+            -w /work "$IMG" \
+            python3 tools/pin_preflight.py --manifest pin_manifest.json \
+              --workflow .github/workflows/ple-v0-iso.yml \
+              --lockfile uv.lock --mode oci-realistic --execute-sweep \
+              --realistic-seconds 330 --scratch /scratch/ple-scratch \
+              --receipt-out /receipt/receipt.json
+          cat ple-receipt/receipt.json
+          python3 -c "import json;r=json.load(open('ple-receipt/receipt.json'));s=r['sweep'];assert r['mode']=='oci-realistic' and r['ok'] and s['ok'] and s['execution']=='oci-container' and s['elapsed_seconds']>=330 and s['turns_executed']==0 and s['model_api_calls']==0 and s['secrets_read'] is False and s['dev_tasks_touched']==0 and r['open_g05_g09_gaps_count']==0 and r['model_turns']==0,r"
+
       - name: Dummy synthetic results (non-dev, denominator 5)
         if: inputs.mode == 'dummy-receipt' || inputs.mode == 'dummy-subprocess'
         run: |

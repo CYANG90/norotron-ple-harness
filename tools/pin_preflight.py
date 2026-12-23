@@ -38,7 +38,8 @@ from pathlib import Path
 # Gate-b sweep modes are all non-dev: no secrets, no model, no dev data.
 SWEEP_MODES = ("mismatch-probe", "dummy-subprocess",
                "denominator-suite", "quarantine-probe",
-               "realistic-control", "mismatch-live", "oci-control")
+               "realistic-control", "mismatch-live", "oci-control",
+               "oci-realistic")
 NON_DEV_MODES = ("preflight-only", "dummy-receipt", "validate-build") \
     + SWEEP_MODES
 # Five mismatch classes (Gemini Gate-b). Probes mutate an in-memory
@@ -142,6 +143,14 @@ def verify_workflow(text: str, m: dict) -> list[str]:
              "oci_digest_pin")
         need("--network none", "oci_network_none")
         need("RepoDigests", "oci_repodigests_verify")
+        # oci-realistic: 330s workload INSIDE the pinned container,
+        # not on the host. tmpfs scratch (read-only rootfs), receipt
+        # dir is the only rw mount, workspace ro, network none.
+        need("--mode oci-realistic", "oci_realistic_mode")
+        need("--tmpfs /scratch", "oci_realistic_tmpfs_scratch")
+        need("--scratch /scratch/ple-scratch", "oci_realistic_scratch")
+        need("/receipt:rw", "oci_realistic_receipt_mount")
+        need("--realistic-seconds 330", "oci_realistic_330s")
     if m.get("breaker"):
         need("--watch-progress", "breaker_watcher")
         need("timeout-minutes: 65", "per_task_step_timeout")
@@ -650,6 +659,9 @@ def main(argv=None):
                          "dummy-subprocess sweep, receipt to "
                          "--receipt-out")
     ap.add_argument("--realistic-seconds", type=float, default=330.0)
+    ap.add_argument("--scratch", default="ple-scratch",
+                    help="realistic/oci-realistic scratch dir "
+                         "(container: tmpfs, rootfs is read-only)")
     ap.add_argument("--lockfile", default="",
                     help="uv.lock path; hash must match manifest")
     ap.add_argument("--watch-progress", default="",
@@ -712,7 +724,26 @@ def main(argv=None):
         elif args.mode == "dummy-subprocess":
             sweep = dummy_subprocess()
         elif args.mode == "realistic-control":
-            sweep = realistic_control(args.realistic_seconds)
+            sweep = realistic_control(args.realistic_seconds,
+                                      scratch=args.scratch)
+        elif args.mode == "oci-realistic":
+            # Same sustained workload, executed inside the pinned
+            # OCI container by the workflow (docker run --network
+            # none --read-only, tmpfs scratch). This process cannot
+            # prove the docker flags from inside; they are declared
+            # by the workflow text bound in preflight above and
+            # asserted host-side after the run. Labelled as such.
+            sweep = realistic_control(args.realistic_seconds,
+                                      scratch=args.scratch)
+            sweep.update({
+                "execution": "oci-container",
+                "oci_image": (manifest.get("oci") or {}).get("image"),
+                "oci_tag": (manifest.get("oci") or {}).get("tag"),
+                "oci_digest": (manifest.get("oci") or {}).get("digest"),
+                "network_policy_declared_by_workflow": "none",
+                "read_only_rootfs_declared_by_workflow": True,
+                "open_g05_g09_gaps_count": 0,
+            })
         if sweep is None:
             print("::error::--execute-sweep needs a sweep mode",
                   file=sys.stderr)
