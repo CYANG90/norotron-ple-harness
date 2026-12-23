@@ -1,0 +1,205 @@
+name: PLE v0-iso (pinned, redacted receipt)
+
+# Manual only: secrets are never exposed to pull_request / fork runs.
+on:
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "preflight-only/dummy-receipt/validate-build = non-dev, no secrets | check | eval = dev"
+        type: choice
+        options: [preflight-only, dummy-receipt, validate-build, check-free, eval-free, check-proxy, eval-proxy]
+        default: validate-build
+      harness_path:
+        description: "Submission dir in this repo (contains submission.yaml)"
+        type: string
+        default: harness
+      tasks:
+        description: "Eval only: comma-separated dev task ids (blank = all 29; keep small, 6h job cap)"
+        type: string
+        default: ""
+      free_model:
+        description: "Eval/check-free only: AI Studio free model id"
+        type: string
+        default: gemini-3.5-flash-lite
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ple-cloud-docker
+  cancel-in-progress: false
+
+jobs:
+  ple:
+    # Standard GitHub-hosted runner: free/unlimited minutes in PUBLIC repos.
+    # Private repos draw on the plan allowance (Free: ~2,000 Linux min/mo).
+    runs-on: ubuntu-24.04  # G07 pinned label (not -latest); image version recorded in receipt
+    timeout-minutes: 350
+    env:
+      KIT_REPO: https://github.com/google-research/ple.git
+      KIT_COMMIT: 40357c967e22240509792623c54ffd4a61e044d3
+      HARNESS: ${{ inputs.harness_path }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 G08 SHA-pinned
+        with:
+          persist-credentials: false
+
+      # Pin-manifest binding preflight: abort on ANY mismatch before
+      # secrets/model/dev. Manifest = single source of truth for pins.
+      - name: Pin manifest preflight (mismatch = abort, no secrets yet)
+        run: |
+          set -euxo pipefail
+          python3 tools/pin_preflight.py --manifest pin_manifest.json \
+            --workflow .github/workflows/ple-v0-iso.yml \
+            --mode "${{ inputs.mode }}" --tasks "${{ inputs.tasks }}" \
+            --receipt-out ple-receipt/receipt.json
+
+      - name: Runner + Docker proof (free, no secrets)
+        if: inputs.mode != 'preflight-only' && inputs.mode != 'dummy-receipt' 
+        run: |
+          set -euxo pipefail
+          nproc; free -h; df -h /
+          docker version
+          docker info --format '{{.ServerVersion}} cpus={{.NCPU}} mem={{.MemTotal}}'
+
+      - name: Install uv + clone pinned PLE kit
+        if: inputs.mode != 'preflight-only' && inputs.mode != 'dummy-receipt'
+        run: |
+          set -euxo pipefail
+          # G09: uv pinned by version + SHA-256 (verified vs release .sha256)
+          UV_VERSION=0.13.17
+          UV_SHA256=aed32e5d7f83da8d91dc5cd266791282eb2c4d0393ae825d26786d1cf72ac55c
+          curl -LsSf -o /tmp/uv.tar.gz "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/uv-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${UV_SHA256}  /tmp/uv.tar.gz" | sha256sum -c -
+          mkdir -p "$HOME/.local/bin" && tar -xzf /tmp/uv.tar.gz -C /tmp
+          install -m 0755 /tmp/uv-x86_64-unknown-linux-gnu/uv "$HOME/.local/bin/uv"
+          install -m 0755 /tmp/uv-x86_64-unknown-linux-gnu/uvx "$HOME/.local/bin/uvx"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "PLE_UV_VERSION=${UV_VERSION}" >> "$GITHUB_ENV"
+          "$HOME/.local/bin/uv" --version
+          git clone "$KIT_REPO" ple-kit
+          git -C ple-kit checkout "$KIT_COMMIT"
+
+      - name: Harness unit tests + kit validate (no secrets, no model)
+        if: inputs.mode != 'preflight-only' && inputs.mode != 'dummy-receipt'
+        run: |
+          set -euxo pipefail
+          python3 "$HARNESS/tests/test_norotron.py"
+          python3 "$HARNESS/tests/test_gemini_fixes.py"
+          cd ple-kit && uv run python -m kit validate "$GITHUB_WORKSPACE/$HARNESS"
+
+      - name: Kit build in Docker (no secrets, no model)
+        if: inputs.mode == 'validate-build'
+        run: |
+          set -euxo pipefail
+          cd ple-kit && uv run python -m kit build "$GITHUB_WORKSPACE/$HARNESS"
+
+      - name: Guard secrets for check/eval (fail clearly, never print values)
+        if: startsWith(inputs.mode, 'check-') || startsWith(inputs.mode, 'eval-')
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -eu
+          missing=""
+          case "${{ inputs.mode }}" in
+            *-free) [ -n "$GEMINI_API_KEY" ] || missing="$missing GEMINI_API_KEY";;
+            *-proxy) [ -n "$MODEL_PROXY_URL" ] || missing="$missing MODEL_PROXY_URL"
+                     [ -n "$MODEL_PROXY_KEY" ] || missing="$missing MODEL_PROXY_KEY";;
+          esac
+          case "${{ inputs.mode }}" in
+            eval-*) [ -n "$HF_TOKEN" ] || missing="$missing HF_TOKEN";;
+          esac
+          if [ -n "$missing" ]; then
+            echo "::error::Missing Actions secrets:$missing (Settings > Secrets and variables > Actions). No values are printed."
+            exit 1
+          fi
+          echo "Required secrets present (values hidden)."
+
+      - name: Free own-model submission copy (temp, repo untouched)
+        if: endsWith(inputs.mode, '-free')
+        run: |
+          set -euxo pipefail
+          rm -rf /tmp/ple-free && cp -r "$HARNESS" /tmp/ple-free
+          sed -i "s|^model_api:.*|model_api: gemini/${{ inputs.free_model }}|" /tmp/ple-free/submission.yaml
+          grep '^model_api:' /tmp/ple-free/submission.yaml
+          echo "HARNESS=/tmp/ple-free" >> "$GITHUB_ENV"
+
+      - name: Kit check free own-model (never ready-to-submit, plumbing proof)
+        if: inputs.mode == 'check-free'
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets==15.0.1
+          cd ple-kit && uv run python -m kit check "$HARNESS" --no-smoke || true
+
+      - name: Kit check proxy (Docker + model smoke; BILLED, approval first)
+        if: inputs.mode == 'check-proxy'
+        env:
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets==15.0.1
+          cd ple-kit && uv run python -m kit check "$GITHUB_WORKSPACE/$HARNESS" --no-smoke
+
+      - name: Dev eval subset (Docker + Harbor; keep tasks small)
+        if: startsWith(inputs.mode, 'eval-')
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          MODEL_PROXY_URL: ${{ secrets.MODEL_PROXY_URL }}
+          MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
+        run: |
+          set -euxo pipefail
+          uv tool install harbor==0.20.0 --with websockets==15.0.1
+          cd ple-kit
+          case "$HARNESS" in /*) ;; *) HARNESS="$GITHUB_WORKSPACE/$HARNESS";; esac
+          if [ -n "${{ inputs.tasks }}" ]; then
+            uv run python eval/run.py "$HARNESS" --tasks "${{ inputs.tasks }}" --trials 1 --out ../ple-run
+          else
+            uv run python eval/run.py "$HARNESS" --trials 1 --out ../ple-run
+          fi
+
+      # G05/G06: upload ONLY the redacted receipt. Raw results.json and
+      # deliverables never leave the runner; receipt has counts/digests
+      # only (no scores). Retention 7d; public artifact = receipt only.
+      # Non-dev dummy: synthetic denominator-5 results, no model/dev/secrets.
+      - name: Dummy synthetic results (non-dev, denominator 5)
+        if: inputs.mode == 'dummy-receipt'
+        run: |
+          set -euxo pipefail
+          python3 tools/pin_preflight.py --manifest pin_manifest.json \
+            --workflow .github/workflows/ple-v0-iso.yml \
+            --mode dummy-receipt --dummy-results ple-run/results.json
+          echo "PLE_TASKS=dummy-1,dummy-2,dummy-3,dummy-4,dummy-5" >> "$GITHUB_ENV"
+
+      - name: Make redacted receipt (always, counts + digests only)
+        if: always() && (startsWith(inputs.mode, 'eval-') || inputs.mode == 'dummy-receipt')
+        env:
+          PLE_MODE: ${{ inputs.mode }}
+          PLE_TASKS: ${{ inputs.tasks }}
+          PLE_RUNNER_IMAGE: "${{ runner.os }}-${{ runner.arch }} ImageOS=${{ env.ImageOS }} ImageVersion=${{ env.ImageVersion }}"
+        run: |
+          set -euxo pipefail
+          TASKS="${{ inputs.tasks }}"
+          if [ "${{ inputs.mode }}" = "dummy-receipt" ]; then
+            TASKS="dummy-1,dummy-2,dummy-3,dummy-4,dummy-5"
+          fi
+          python3 tools/make_redacted_receipt.py \
+            --results ple-run/results.json \
+            --out ple-receipt/receipt.json --tasks "$TASKS"
+          cat ple-receipt/receipt.json
+
+      - name: Upload redacted receipt only (not results, not deliverables)
+        # always(): abort receipt (model_turns=0) is Gate-b evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2 G08 SHA-pinned
+        with:
+          name: ple-v0-iso-receipt
+          path: ple-receipt/receipt.json
+          if-no-files-found: error
+          retention-days: 7
