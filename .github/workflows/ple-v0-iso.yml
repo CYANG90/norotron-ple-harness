@@ -193,6 +193,10 @@ jobs:
           case "$HARNESS" in /*) ;; *) HARNESS="$GITHUB_WORKSPACE/$HARNESS";; esac
           if [ -n "${{ inputs.tasks }}" ]; then
             python3 "$GITHUB_WORKSPACE/tools/pin_preflight.py" --watch-progress "$GITHUB_WORKSPACE/ple-progress.jsonl" --watch-seconds 3600 --kill-pattern "eval/run.py" &
+            WATCH_PID=$!
+            python3 "$GITHUB_WORKSPACE/tools/pin_preflight.py" --heartbeat-progress "$GITHUB_WORKSPACE/ple-progress.jsonl" --heartbeat-seconds 60 --heartbeat-pattern "eval/run.py" --watch-seconds 3600 &
+            HB_PID=$!
+            trap 'kill $WATCH_PID $HB_PID 2>/dev/null || true' EXIT
           uv run --frozen python eval/run.py "$HARNESS" --tasks "${{ inputs.tasks }}" --trials 1 --out ../ple-run
           else
             uv run --frozen python eval/run.py "$HARNESS" --trials 1 --out ../ple-run
