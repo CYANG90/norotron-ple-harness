@@ -38,7 +38,7 @@ from pathlib import Path
 # Gate-b sweep modes are all non-dev: no secrets, no model, no dev data.
 SWEEP_MODES = ("mismatch-probe", "dummy-subprocess",
                "denominator-suite", "quarantine-probe",
-               "realistic-control")
+               "realistic-control", "mismatch-live", "oci-control")
 NON_DEV_MODES = ("preflight-only", "dummy-receipt", "validate-build") \
     + SWEEP_MODES
 # Five mismatch classes (Gemini Gate-b). Probes mutate an in-memory
@@ -130,6 +130,21 @@ def verify_workflow(text: str, m: dict) -> list[str]:
             problems.append("pin_mismatch:ceiling_abort_turns")
         if ceilings.get("dummy_real_measured_count") != 0:
             problems.append("pin_mismatch:ceiling_dummy_real_measured")
+    # Remediation pins: uv.lock frozen, OCI digest, breaker watcher.
+    lock = m.get("uv_lock") or {}
+    if lock:
+        need(lock.get("sha256", ""), "uv_lock_sha256")
+        need("uv sync --frozen", "uv_sync_frozen")
+        forbid(r"uv tool install", "uv_unfrozen_tool_install")
+    oci = m.get("oci") or {}
+    if oci:
+        need(f"{oci.get('image')}:{oci.get('tag')}@{oci.get('digest')}",
+             "oci_digest_pin")
+        need("--network none", "oci_network_none")
+        need("RepoDigests", "oci_repodigests_verify")
+    if m.get("breaker"):
+        need("--watch-progress", "breaker_watcher")
+        need("timeout-minutes: 65", "per_task_step_timeout")
     # Preflight step itself must exist and run before secrets guard.
     need("tools/pin_preflight.py", "preflight_step")
     if "pin_preflight.py" in text and "Guard secrets" in text and \
@@ -179,6 +194,17 @@ def preflight(*, manifest: dict, workflow_text: str, mode: str,
             f"ceiling_tasks_per_run:{len(requested)}>{cap}")
     problems += verify_workflow(workflow_text, manifest)
     problems += verify_runtime(manifest, env or {})
+    env = env or {}
+    if env.get("PLE_LOCK_PATH"):
+        problems += verify_lockfile(manifest, env["PLE_LOCK_PATH"])
+    fp = fingerprint(manifest, env)
+    baseline = None
+    if env.get("PLE_FINGERPRINT_BASELINE"):
+        try:
+            baseline = json.loads(env["PLE_FINGERPRINT_BASELINE"])
+        except Exception:
+            problems.append("fingerprint_baseline_unparseable")
+    problems += fingerprint_drift(fp, baseline)
     return {
         "schema": "ple-v0-iso-pin-preflight/1",
         "ok": not problems,
@@ -199,6 +225,7 @@ def preflight(*, manifest: dict, workflow_text: str, mode: str,
         "secrets_read": False,
         "dev_tasks_touched": 0,
         "pin_manifest_digest": manifest_digest(manifest),
+        "fingerprint": fp,
         "problems": sorted(set(problems)),
     }
 
@@ -387,6 +414,147 @@ def realistic_control(seconds: float = 330.0,
             "secrets_read": False, "dev_tasks_touched": 0}
 
 
+def file_sha256(path: str) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def verify_lockfile(manifest: dict, lock_path: str) -> list[str]:
+    """uv.lock on disk must hash to the manifest pin (live check)."""
+    lock = manifest.get("uv_lock") or {}
+    if not lock:
+        return ["pin_mismatch:uv_lock_missing_from_manifest"]
+    if not Path(lock_path).is_file():
+        return ["pin_mismatch:uv_lock_file_missing"]
+    if file_sha256(lock_path) != lock.get("sha256"):
+        return ["pin_mismatch:uv_lock_sha256"]
+    return []
+
+
+def fingerprint(manifest: dict, env: dict | None = None) -> dict:
+    """Per-run environment fingerprint; drift vs baseline = halt."""
+    env = env or {}
+    dpkg_hash = "unavailable"
+    try:
+        cp = subprocess.run(["dpkg-query", "-W", "-f=${Package} ${Version}\n"],
+                            capture_output=True, text=True, timeout=30)
+        if cp.returncode == 0 and cp.stdout:
+            dpkg_hash = hashlib.sha256(
+                cp.stdout.encode()).hexdigest()
+    except Exception:
+        pass
+    uname = os.uname() if hasattr(os, "uname") else None
+    return {
+        "image_os": env.get("ImageOS", "unknown"),
+        "image_version": env.get("ImageVersion", "unknown"),
+        "kernel": uname.release if uname else "unknown",
+        "machine": uname.machine if uname else "unknown",
+        "python": sys.version.split()[0],
+        "dpkg_snapshot_sha256": dpkg_hash,
+        "uv_lock_sha256": (manifest.get("uv_lock") or {}).get("sha256"),
+        "pin_manifest_digest": manifest_digest(manifest),
+        "oci_digest": (manifest.get("oci") or {}).get("digest"),
+    }
+
+
+def fingerprint_drift(current: dict, baseline: dict | None) -> list[str]:
+    if not baseline:
+        return []
+    return [f"fingerprint_drift:{k}" for k in sorted(baseline)
+            if baseline.get(k) not in (None, "unknown", "unavailable")
+            and current.get(k) != baseline.get(k)]
+
+
+def evaluate_breaker(events: list[dict], *, now: float,
+                     start: float | None = None,
+                     no_progress_minutes: float = 10,
+                     max_identical: int = 4,
+                     max_errors: int = 6) -> dict:
+    """Active breaker decision from progress events (pure, tested).
+
+    Trips on: no progress event for > no_progress_minutes, >=
+    max_identical consecutive identical tool calls, or >= max_errors
+    consecutive errors. Trip = kill + Fail_verified receipt, never a
+    silent retry."""
+    last_progress = max((e.get("ts", 0) for e in events
+                         if e.get("kind") == "progress"),
+                        default=start)
+    if last_progress is not None and \
+            now - last_progress > no_progress_minutes * 60:
+        return {"trip": True, "reason": "breaker_no_progress",
+                "events": len(events)}
+    run_ident = run_err = 0
+    prev = None
+    for e in events:
+        sig = e.get("tool_call")
+        run_ident = run_ident + 1 if sig and sig == prev else 1
+        prev = sig
+        run_err = run_err + 1 if e.get("kind") == "error" else 0
+        if sig and run_ident >= max_identical:
+            return {"trip": True, "reason": "breaker_identical_calls",
+                    "events": len(events)}
+        if run_err >= max_errors:
+            return {"trip": True, "reason": "breaker_error_storm",
+                    "events": len(events)}
+    return {"trip": False, "reason": None, "events": len(events)}
+
+
+def watch_progress(path: str, *, seconds: float = 3600,
+                   poll: float = 15.0, kill_pattern: str = "",
+                   no_progress_minutes: float = 10) -> dict:
+    """Background watcher: trip file + optional kill on breaker trip."""
+    start = time.time()
+    trip_path = Path(path + ".trip")
+    while time.time() - start < seconds:
+        events = []
+        p = Path(path)
+        if p.is_file():
+            for line in p.read_text().splitlines():
+                try:
+                    events.append(json.loads(line))
+                except Exception:
+                    pass
+        decision = evaluate_breaker(
+            events, now=time.time(), start=start,
+            no_progress_minutes=no_progress_minutes)
+        if decision["trip"]:
+            trip_path.write_text(json.dumps(decision) + "\n")
+            if kill_pattern:
+                subprocess.run(["pkill", "-f", kill_pattern],
+                               capture_output=True)
+            return decision
+        time.sleep(poll)
+    return {"trip": False, "reason": None, "events": 0}
+
+
+LIVE_MISMATCH_CLASSES = ("uv-checksum", "uv-lock-hash", "action-sha",
+                         "mount-network", "oci-digest")
+
+
+def tamper_copy(manifest: dict, workflow_text: str, lock_text: str,
+                probe: str) -> tuple[str, str]:
+    """Return (tampered_workflow, tampered_lock) for a LIVE dispatch:
+    workflow writes these copies to disk and runs a fresh preflight
+    process against them; it must exit 2. Deployed pins untouched."""
+    wf, lock = workflow_text, lock_text
+    if probe == "uv-checksum":
+        wf = wf.replace(manifest["uv"]["tarball_sha256"], "0" * 64)
+    elif probe == "uv-lock-hash":
+        lock = lock + "\n# tampered\n"
+    elif probe == "action-sha":
+        wf = wf.replace(
+            manifest["actions"]["actions/checkout"]["sha"], "0" * 40)
+    elif probe == "mount-network":
+        wf = wf.replace(f"path: {manifest['artifact']['path']}",
+                        "path: ple-run/results.json")
+    elif probe == "oci-digest":
+        wf = wf.replace(manifest["oci"]["digest"],
+                        "sha256:" + "0" * 64)
+    else:
+        raise ValueError(f"unknown live mismatch probe: {probe}")
+    return wf, lock
+
+
+
 def write_preflight_receipt(path: str, result: dict) -> dict:
     """Receipt for every preflight outcome, abort included (Gate-b).
 
@@ -427,6 +595,11 @@ def write_preflight_receipt(path: str, result: dict) -> dict:
         "complete": False,
         "ceilings": result["ceilings"],
         "pin_manifest_digest": result["pin_manifest_digest"],
+        "fingerprint": result.get("fingerprint"),
+        "breaker": {"no_progress_minutes": 10,
+                    "max_identical_tool_calls": 4,
+                    "max_consecutive_errors": 6,
+                    "auto_retries_disabled_for_pass1": True},
         "problems": result["problems"],
     }
     assert receipt["model_turns"] == 0
@@ -473,8 +646,35 @@ def main(argv=None):
                          "dummy-subprocess sweep, receipt to "
                          "--receipt-out")
     ap.add_argument("--realistic-seconds", type=float, default=330.0)
+    ap.add_argument("--lockfile", default="",
+                    help="uv.lock path; hash must match manifest")
+    ap.add_argument("--watch-progress", default="",
+                    help="breaker watcher: progress JSONL path")
+    ap.add_argument("--watch-seconds", type=float, default=3600.0)
+    ap.add_argument("--kill-pattern", default="")
+    ap.add_argument("--tamper-out", default="",
+                    help="mismatch-live: write tampered copies here")
     args = ap.parse_args(argv)
+    if args.watch_progress:
+        print(json.dumps(watch_progress(
+            args.watch_progress, seconds=args.watch_seconds,
+            kill_pattern=args.kill_pattern), sort_keys=True))
+        return 0
     manifest = json.loads(Path(args.manifest).read_text())
+    if args.lockfile:
+        os.environ["PLE_LOCK_PATH"] = args.lockfile
+    if args.tamper_out:
+        out = Path(args.tamper_out)
+        out.mkdir(parents=True, exist_ok=True)
+        lock_text = Path(args.lockfile or "uv.lock").read_text() \
+            if Path(args.lockfile or "uv.lock").is_file() else ""
+        wf_t, lock_t = tamper_copy(
+            manifest, Path(args.workflow).read_text(), lock_text,
+            args.probe)
+        (out / "workflow.yml").write_text(wf_t)
+        (out / "uv.lock").write_text(lock_t)
+        print(f"tampered copies for {args.probe} in {out}")
+        return 0
     text = Path(args.workflow).read_text()
     result = preflight(manifest=manifest, workflow_text=text,
                        mode=args.mode,

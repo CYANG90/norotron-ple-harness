@@ -7,7 +7,7 @@ on:
       mode:
         description: "preflight-only/dummy-receipt/validate-build = non-dev, no secrets | check | eval = dev"
         type: choice
-        options: [preflight-only, dummy-receipt, validate-build, mismatch-probe, dummy-subprocess, denominator-suite, quarantine-probe, realistic-control, check-free, eval-free, check-proxy, eval-proxy]
+        options: [preflight-only, dummy-receipt, validate-build, mismatch-probe, mismatch-live, oci-control, dummy-subprocess, denominator-suite, quarantine-probe, realistic-control, check-free, eval-free, check-proxy, eval-proxy]
         default: validate-build
       harness_path:
         description: "Submission dir in this repo (contains submission.yaml)"
@@ -20,7 +20,7 @@ on:
       probe:
         description: "mismatch-probe only: mismatch class"
         type: choice
-        options: [runner-image, uv-checksum, uv-lock-hash, action-sha, mount-network]
+        options: [runner-image, uv-checksum, uv-lock-hash, action-sha, mount-network, oci-digest]
         default: runner-image
       free_model:
         description: "Eval/check-free only: AI Studio free model id"
@@ -57,7 +57,7 @@ jobs:
           python3 tools/pin_preflight.py --manifest pin_manifest.json \
             --workflow .github/workflows/ple-v0-iso.yml \
             --mode "${{ inputs.mode }}" --tasks "${{ inputs.tasks }}" --probe "${{ inputs.probe }}" \
-            --receipt-out ple-receipt/receipt.json
+            --lockfile uv.lock --receipt-out ple-receipt/receipt.json
 
       - name: Runner + Docker proof (free, no secrets)
         if: inputs.mode == 'validate-build' || startsWith(inputs.mode, 'check-') || startsWith(inputs.mode, 'eval-')
@@ -68,7 +68,7 @@ jobs:
           docker info --format '{{.ServerVersion}} cpus={{.NCPU}} mem={{.MemTotal}}'
 
       - name: Install uv + clone pinned PLE kit
-        if: inputs.mode == 'validate-build' || startsWith(inputs.mode, 'check-') || startsWith(inputs.mode, 'eval-')
+        if: inputs.mode == 'validate-build' || inputs.mode == 'oci-control' || inputs.mode == 'mismatch-live' || startsWith(inputs.mode, 'check-') || startsWith(inputs.mode, 'eval-')
         run: |
           set -euxo pipefail
           # G09: uv pinned by version + SHA-256 (verified vs release .sha256)
@@ -138,7 +138,9 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euxo pipefail
-          uv tool install harbor==0.20.0 --with websockets==15.0.1
+          # locked deps harbor==0.20.0 websockets==15.0.1 openai==3.26.1
+          uv sync --frozen --no-install-project --python 3.12
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           cd ple-kit && uv run python -m kit check "$HARNESS" --no-smoke || true
 
       - name: Kit check proxy (Docker + model smoke; BILLED, approval first)
@@ -148,11 +150,14 @@ jobs:
           MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
         run: |
           set -euxo pipefail
-          uv tool install harbor==0.20.0 --with websockets==15.0.1
+          # locked deps harbor==0.20.0 websockets==15.0.1 openai==3.26.1
+          uv sync --frozen --no-install-project --python 3.12
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           cd ple-kit && uv run python -m kit check "$GITHUB_WORKSPACE/$HARNESS" --no-smoke
 
       - name: Dev eval subset (Docker + Harbor; keep tasks small)
         if: startsWith(inputs.mode, 'eval-')
+        timeout-minutes: 65  # 60m per-task ceiling + receipt flush
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -160,13 +165,16 @@ jobs:
           MODEL_PROXY_KEY: ${{ secrets.MODEL_PROXY_KEY }}
         run: |
           set -euxo pipefail
-          uv tool install harbor==0.20.0 --with websockets==15.0.1
+          # locked deps harbor==0.20.0 websockets==15.0.1 openai==3.26.1
+          uv sync --frozen --no-install-project --python 3.12
+          echo "$GITHUB_WORKSPACE/.venv/bin" >> "$GITHUB_PATH"
           cd ple-kit
           case "$HARNESS" in /*) ;; *) HARNESS="$GITHUB_WORKSPACE/$HARNESS";; esac
           if [ -n "${{ inputs.tasks }}" ]; then
-            uv run python eval/run.py "$HARNESS" --tasks "${{ inputs.tasks }}" --trials 1 --out ../ple-run
+            python3 "$GITHUB_WORKSPACE/tools/pin_preflight.py" --watch-progress "$GITHUB_WORKSPACE/ple-progress.jsonl" --watch-seconds 3600 --kill-pattern "eval/run.py" &
+          uv run --frozen python eval/run.py "$HARNESS" --tasks "${{ inputs.tasks }}" --trials 1 --out ../ple-run
           else
-            uv run python eval/run.py "$HARNESS" --trials 1 --out ../ple-run
+            uv run --frozen python eval/run.py "$HARNESS" --trials 1 --out ../ple-run
           fi
 
       # Gate-b sweep execution (non-dev, no secrets/model/dev):
@@ -182,6 +190,42 @@ jobs:
             --realistic-seconds 330 \
             --receipt-out ple-receipt/receipt.json
           cat ple-receipt/receipt.json
+
+
+      # Remediation: uv.lock sha256 146b0c4737b5423e1073b69cffa643552f9d60c06e53357c453bd9dd56b99eb7 (manifest-bound, preflight verified)
+      - name: Live mismatch dispatch (tampered copy, fresh process must abort)
+        if: inputs.mode == 'mismatch-live'
+        run: |
+          set -uxo pipefail
+          python3 tools/pin_preflight.py --manifest pin_manifest.json \
+            --workflow .github/workflows/ple-v0-iso.yml --lockfile uv.lock \
+            --mode mismatch-live --probe "${{ inputs.probe }}" \
+            --tamper-out /tmp/ple-tamper
+          set +e
+          python3 tools/pin_preflight.py --manifest pin_manifest.json \
+            --workflow /tmp/ple-tamper/workflow.yml \
+            --lockfile /tmp/ple-tamper/uv.lock \
+            --mode eval-free --tasks tamper-probe \
+            --receipt-out ple-receipt/receipt.json
+          code=$?
+          set -e
+          cat ple-receipt/receipt.json
+          # Live proof = fresh process aborted (exit 2) pre-secrets/model/dev
+          test "$code" -eq 2
+          python3 -c "import json;r=json.load(open('ple-receipt/receipt.json'));assert r['model_turns']==0 and r['secrets_read'] is False and r['block_reason']=='Blocked_isolation',r"
+
+      - name: OCI digest-pinned control (network none, read-only)
+        if: inputs.mode == 'oci-control'
+        run: |
+          set -euxo pipefail
+          IMG="docker.io/library/python:3.12.16-slim-bookworm@sha256:b450995effd08ae0f3814422db6814e787c1684a4bf70e5742dba7d101d3cb0d"
+          docker pull "$IMG"
+          docker image inspect "$IMG" --format '{{json .RepoDigests}}' | grep -F "sha256:b450995effd08ae0f3814422db6814e787c1684a4bf70e5742dba7d101d3cb0d"
+          docker run --rm --network none --read-only \
+            -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$IMG" \
+            python3 tools/pin_preflight.py --manifest pin_manifest.json \
+              --workflow .github/workflows/ple-v0-iso.yml \
+              --lockfile uv.lock --mode preflight-only
 
       # G05/G06: upload ONLY the redacted receipt. Raw results.json and
       # deliverables never leave the runner; receipt has counts/digests
