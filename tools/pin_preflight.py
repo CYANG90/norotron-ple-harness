@@ -526,7 +526,8 @@ def watch_progress(path: str, *, seconds: float = 3600,
     return {"trip": False, "reason": None, "events": 0}
 
 
-LIVE_MISMATCH_CLASSES = ("uv-checksum", "uv-lock-hash", "action-sha",
+LIVE_MISMATCH_CLASSES = ("runner-image", "uv-checksum",
+                         "uv-lock-hash", "action-sha",
                          "mount-network", "oci-digest")
 
 
@@ -536,7 +537,10 @@ def tamper_copy(manifest: dict, workflow_text: str, lock_text: str,
     workflow writes these copies to disk and runs a fresh preflight
     process against them; it must exit 2. Deployed pins untouched."""
     wf, lock = workflow_text, lock_text
-    if probe == "uv-checksum":
+    if probe == "runner-image":
+        wf = wf.replace(f"runs-on: {manifest['runner_label']}",
+                        "runs-on: ubuntu-latest")
+    elif probe == "uv-checksum":
         wf = wf.replace(manifest["uv"]["tarball_sha256"], "0" * 64)
     elif probe == "uv-lock-hash":
         lock = lock + "\n# tampered\n"

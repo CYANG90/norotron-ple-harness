@@ -218,9 +218,9 @@ jobs:
         if: inputs.mode == 'oci-control'
         run: |
           set -euxo pipefail
-          IMG="docker.io/library/python:3.12.16-slim-bookworm@sha256:b450995effd08ae0f3814422db6814e787c1684a4bf70e5742dba7d101d3cb0d"
+          IMG="docker.io/library/python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
           docker pull "$IMG"
-          docker image inspect "$IMG" --format '{{json .RepoDigests}}' | grep -F "sha256:b450995effd08ae0f3814422db6814e787c1684a4bf70e5742dba7d101d3cb0d"
+          docker image inspect "$IMG" --format '{{json .RepoDigests}}' | grep -F "sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
           docker run --rm --network none --read-only \
             -v "$GITHUB_WORKSPACE:/work:ro" -w /work "$IMG" \
             python3 tools/pin_preflight.py --manifest pin_manifest.json \
