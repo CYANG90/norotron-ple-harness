@@ -175,6 +175,9 @@ def verify_workflow(text: str, m: dict) -> list[str]:
     need('egress.py:/egress.py:ro', "through_proxy_kit_egress")
     need("--network ple-serve-net", "through_proxy_internal_net")
     need("HTTPS_PROXY=http://egress:3128", "through_proxy_env")
+    # cap-drop ALL strips root DAC_OVERRIDE: client must run as the
+    # runner uid:gid or it cannot write the runner-owned receipt.
+    need('--user "$(id -u):$(id -g)"', "through_proxy_receipt_user")
     if (m.get("hard_caps") or {}).get("canary_batch_max_model_calls") != 1800 or \
             (m.get("hard_caps") or {}).get("canary_batch_max_tokens") != 30000000 or \
             (m.get("hard_caps") or {}).get("dollar_envelope_usd_eval_free") != 0 or \
