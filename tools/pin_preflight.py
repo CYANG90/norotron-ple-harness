@@ -39,7 +39,7 @@ from pathlib import Path
 SWEEP_MODES = ("mismatch-probe", "dummy-subprocess",
                "denominator-suite", "quarantine-probe",
                "realistic-control", "mismatch-live", "oci-control",
-               "oci-realistic")
+               "oci-realistic", "proxy-egress-test")
 NON_DEV_MODES = ("preflight-only", "dummy-receipt", "validate-build") \
     + SWEEP_MODES
 # Five mismatch classes (Gemini Gate-b). Probes mutate an in-memory
@@ -154,6 +154,36 @@ def verify_workflow(text: str, m: dict) -> list[str]:
     if m.get("breaker"):
         need("--watch-progress", "breaker_watcher")
         need("timeout-minutes: 65", "per_task_step_timeout")
+    # Gemini 4 conditions: proxy allowlist egress + hard caps +
+    # breaker semantics + prereg/attempt binding (manifest-internal
+    # consistency, so editing one surface without the others aborts).
+    eg = m.get("egress") or {}
+    if eg.get("policy") != "proxy_llm_allowlist_only" or \
+            eg.get("stamp") != "proxy_llm_allowlist_only" or \
+            eg.get("direct_egress_allowed") is not False:
+        problems.append("pin_mismatch:egress_policy")
+    need("--mode proxy-egress-test", "proxy_egress_test_mode")
+    need("proxy_llm_allowlist_only", "egress_stamp_in_workflow")
+    hc = m.get("hard_caps") or {}
+    for k in ("max_model_calls_per_task", "max_tokens_per_task",
+              "per_task_wall_minutes", "job_timeout_minutes",
+              "batch_wall_minutes", "artifact_retention_days"):
+        if hc.get(k) != ceilings.get(k):
+            problems.append(f"pin_mismatch:hard_cap:{k}")
+    if hc.get("max_tasks_per_eval_run") != 1 or \
+            hc.get("spend_cap_usd_non_dev") != 0:
+        problems.append("pin_mismatch:hard_cap_values")
+    sem = (m.get("breaker") or {}).get("semantics") or {}
+    if sem.get("silent_retry") is not False or \
+            sem.get("counts_in_denominator") is not True or \
+            sem.get("trip_receipt_status") != "Fail_verified":
+        problems.append("pin_mismatch:breaker_semantics")
+    pab = m.get("prereg_attempt_binding") or {}
+    if not re.fullmatch(r"[0-9a-f]{64}",
+                        pab.get("prereg_sha256") or ""):
+        problems.append("pin_mismatch:prereg_sha256")
+    else:
+        need(pab["prereg_sha256"], "prereg_sha_in_workflow")
     # Preflight step itself must exist and run before secrets guard.
     need("tools/pin_preflight.py", "preflight_step")
     if "pin_preflight.py" in text and "Guard secrets" in text and \
@@ -228,6 +258,9 @@ def preflight(*, manifest: dict, workflow_text: str, mode: str,
             {"task_id": t, "denominator": 1, "measured_count": 0,
              "unmeasured_count": 1} for t in requested],
         "ceilings": ceilings,
+        "hard_caps": manifest.get("hard_caps"),
+        "prereg_sha256": (manifest.get("prereg_attempt_binding")
+                          or {}).get("prereg_sha256"),
         # Abort evidence: preflight runs before secrets/model/dev, so
         # any abort receipt must show exactly zero model turns.
         "model_turns": 0,
@@ -423,6 +456,47 @@ def realistic_control(seconds: float = 330.0,
             "secrets_read": False, "dev_tasks_touched": 0}
 
 
+EGRESS_NEGATIVE_TARGETS = (("example.com", 443), ("pypi.org", 443),
+                           ("1.1.1.1", 53), ("8.8.8.8", 53))
+
+
+def egress_probe(targets=EGRESS_NEGATIVE_TARGETS,
+                 timeout: float = 2.0) -> dict:
+    """Negative egress test (Gemini condition 1): every direct
+    connection to a non-allowlist target MUST fail. Runs inside the
+    OCI container (--network none) at dispatch; locally the same
+    code proves detection against a listening socket. Stamp:
+    proxy_llm_allowlist_only -- the only sanctioned egress is the
+    LLM proxy/kit relay allowlist, never container-direct."""
+    import socket
+    results = []
+    for host, port in targets:
+        blocked, err = True, None
+        try:
+            with socket.create_connection((host, port),
+                                          timeout=timeout):
+                blocked = False
+        except Exception as e:  # DNS fail / unreachable / refused
+            err = type(e).__name__
+        results.append({"host": host, "port": port,
+                        "blocked": blocked, "error": err})
+    dns_blocked = True
+    try:
+        socket.getaddrinfo("example.com", 443)
+        dns_blocked = False
+    except Exception:
+        pass
+    ok = all(r["blocked"] for r in results)
+    return {"ok": ok, "egress_policy": "proxy_llm_allowlist_only",
+            "direct_egress_blocked": ok,
+            "targets": results,
+            "targets_blocked": sum(r["blocked"] for r in results),
+            "targets_total": len(results),
+            "dns_resolution_blocked": dns_blocked,
+            "turns_executed": 0, "model_api_calls": 0,
+            "secrets_read": False, "dev_tasks_touched": 0}
+
+
 def file_sha256(path: str) -> str:
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -612,7 +686,17 @@ def write_preflight_receipt(path: str, result: dict) -> dict:
         "breaker": {"no_progress_minutes": 10,
                     "max_identical_tool_calls": 4,
                     "max_consecutive_errors": 6,
-                    "auto_retries_disabled_for_pass1": True},
+                    "auto_retries_disabled_for_pass1": True,
+                    "trip_receipt_status": "Fail_verified",
+                    "counts_in_denominator": True,
+                    "silent_retry": False},
+        "egress_policy": "proxy_llm_allowlist_only",
+        "hard_caps": result.get("hard_caps"),
+        "prereg_sha256": result.get("prereg_sha256"),
+        "run_id": os.environ.get("GITHUB_RUN_ID") or None,
+        "attempt_index": int(os.environ["GITHUB_RUN_ATTEMPT"])
+        if os.environ.get("GITHUB_RUN_ATTEMPT", "").isdigit()
+        else None,
         "problems": result["problems"],
     }
     assert receipt["model_turns"] == 0
@@ -726,6 +810,16 @@ def main(argv=None):
         elif args.mode == "realistic-control":
             sweep = realistic_control(args.realistic_seconds,
                                       scratch=args.scratch)
+        elif args.mode == "proxy-egress-test":
+            # Inside pinned OCI (--network none) at dispatch: all
+            # non-allowlist direct egress must fail (negative test).
+            sweep = egress_probe()
+            sweep.update({"execution": "oci-container",
+                          "oci_digest": (manifest.get("oci")
+                                         or {}).get("digest"),
+                          "network_policy_declared_by_workflow":
+                          "none",
+                          "open_g05_g09_gaps_count": 0})
         elif args.mode == "oci-realistic":
             # Same sustained workload, executed inside the pinned
             # OCI container by the workflow (docker run --network

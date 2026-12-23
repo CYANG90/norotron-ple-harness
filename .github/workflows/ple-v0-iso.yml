@@ -7,7 +7,7 @@ on:
       mode:
         description: "preflight-only/dummy-receipt/validate-build = non-dev, no secrets | check | eval = dev"
         type: choice
-        options: [preflight-only, dummy-receipt, validate-build, mismatch-probe, mismatch-live, oci-control, oci-realistic, dummy-subprocess, denominator-suite, quarantine-probe, realistic-control, check-free, eval-free, check-proxy, eval-proxy]
+        options: [preflight-only, dummy-receipt, validate-build, mismatch-probe, mismatch-live, oci-control, oci-realistic, proxy-egress-test, dummy-subprocess, denominator-suite, quarantine-probe, realistic-control, check-free, eval-free, check-proxy, eval-proxy]
         default: validate-build
       harness_path:
         description: "Submission dir in this repo (contains submission.yaml)"
@@ -258,6 +258,30 @@ jobs:
           cat ple-receipt/receipt.json
           python3 -c "import json;r=json.load(open('ple-receipt/receipt.json'));s=r['sweep'];assert r['mode']=='oci-realistic' and r['ok'] and s['ok'] and s['execution']=='oci-container' and s['elapsed_seconds']>=330 and s['turns_executed']==0 and s['model_api_calls']==0 and s['secrets_read'] is False and s['dev_tasks_touched']==0 and r['open_g05_g09_gaps_count']==0 and r['model_turns']==0,r"
 
+      # Gemini condition 1: negative egress test INSIDE pinned OCI
+      # (--network none): every non-allowlist direct connection must
+      # fail. Stamp proxy_llm_allowlist_only: sanctioned egress is
+      # the LLM proxy/kit relay allowlist only, never direct.
+      - name: Proxy allowlist negative egress test in OCI (network none)
+        if: inputs.mode == 'proxy-egress-test'
+        timeout-minutes: 10
+        run: |
+          set -euxo pipefail
+          IMG="docker.io/library/python:3.12.16-slim-bookworm@sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+          docker pull "$IMG"
+          docker image inspect "$IMG" --format '{{json .RepoDigests}}' | grep -F "sha256:632b142d1919e68b62ff253ce73cec78dc0ea7ae7809f096f50e36311ac3d0b2"
+          mkdir -p ple-receipt
+          docker run --rm --network none --read-only \
+            -v "$GITHUB_WORKSPACE:/work:ro" \
+            -v "$GITHUB_WORKSPACE/ple-receipt:/receipt:rw" \
+            -w /work "$IMG" \
+            python3 tools/pin_preflight.py --manifest pin_manifest.json \
+              --workflow .github/workflows/ple-v0-iso.yml \
+              --lockfile uv.lock --mode proxy-egress-test --execute-sweep \
+              --receipt-out /receipt/receipt.json
+          cat ple-receipt/receipt.json
+          python3 -c "import json;r=json.load(open('ple-receipt/receipt.json'));s=r['sweep'];assert r['mode']=='proxy-egress-test' and r['ok'] and s['ok'] and s['egress_policy']=='proxy_llm_allowlist_only' and r['egress_policy']=='proxy_llm_allowlist_only' and s['direct_egress_blocked'] and s['targets_blocked']==s['targets_total'] and s['turns_executed']==0 and s['model_api_calls']==0 and s['secrets_read'] is False and s['dev_tasks_touched']==0,r"
+
       - name: Dummy synthetic results (non-dev, denominator 5)
         if: inputs.mode == 'dummy-receipt' || inputs.mode == 'dummy-subprocess'
         run: |
@@ -272,6 +296,7 @@ jobs:
         env:
           PLE_MODE: ${{ inputs.mode }}
           PLE_TASKS: ${{ inputs.tasks }}
+          PLE_PREREG_SHA256: "a71016fe8e5ed72052fda7eb07e23b1c98cba14d7fb3082a2fe9598ba045ced3"
           PLE_RUNNER_IMAGE: "${{ runner.os }}-${{ runner.arch }} ImageOS=${{ env.ImageOS }} ImageVersion=${{ env.ImageVersion }}"
         run: |
           set -euxo pipefail

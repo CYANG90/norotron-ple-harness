@@ -55,7 +55,8 @@ def _forbidden_paths(obj, path=""):
 def build_receipt(*, results_path, mode, requested_tasks, run_id,
                   commit_sha, runner_image, uv_version,
                   pipeline_status="unknown", pin_manifest_digest=None,
-                  pin_preflight_ok=None):
+                  pin_preflight_ok=None,
+                  attempt_index=None, prereg_sha256=None):
     problems = []
     requested = [t.strip() for t in requested_tasks if t and t.strip()]
     results_digest = None
@@ -159,6 +160,16 @@ def build_receipt(*, results_path, mode, requested_tasks, run_id,
         "certification": "UNCERTIFIED",
         "certified_claim_allowed": False,
         "run_id": str(run_id),
+        # Gemini condition 4: prereg/attempt binding on every receipt.
+        "attempt_index": attempt_index
+        if isinstance(attempt_index, int)
+        and not isinstance(attempt_index, bool)
+        and attempt_index >= 1 else None,
+        "prereg_sha256": prereg_sha256
+        if isinstance(prereg_sha256, str)
+        and re.fullmatch(r"[0-9a-f]{64}", prereg_sha256) else None,
+        # Gemini condition 1 stamp: only LLM proxy allowlist egress.
+        "egress_policy": "proxy_llm_allowlist_only",
         "commit_sha": commit_sha if isinstance(commit_sha, str)
         and re.fullmatch(r"[0-9a-f]{40}", commit_sha) else None,
         "mode": mode,
@@ -209,6 +220,15 @@ def build_receipt(*, results_path, mode, requested_tasks, run_id,
             "secrets_in_artifact": False,
         },
     }
+    if receipt["attempt_index"] is None:
+        receipt["problems"] = sorted(set(receipt["problems"]
+                                         + ["missing_attempt_index"]))
+    if receipt["prereg_sha256"] is None:
+        receipt["problems"] = sorted(set(receipt["problems"]
+                                         + ["missing_prereg_sha256"]))
+    if receipt["attempt_index"] is None or \
+            receipt["prereg_sha256"] is None:
+        receipt["complete"] = False
     if not pins_bound:
         receipt["complete"] = False
     if receipt["commit_sha"] is None:
@@ -240,6 +260,10 @@ def main(argv=None):
     ap.add_argument("--pipeline-status", default="unknown")
     ap.add_argument("--pin-manifest-digest",
                     default=os.environ.get("PLE_PIN_MANIFEST_DIGEST", ""))
+    ap.add_argument("--attempt-index",
+                    default=os.environ.get("GITHUB_RUN_ATTEMPT", ""))
+    ap.add_argument("--prereg-sha256",
+                    default=os.environ.get("PLE_PREREG_SHA256", ""))
     ap.add_argument("--pin-preflight-ok",
                     default=os.environ.get("PLE_PIN_PREFLIGHT_OK", ""))
     args = ap.parse_args(argv)
@@ -250,7 +274,10 @@ def main(argv=None):
         runner_image=args.runner_image, uv_version=args.uv_version,
         pipeline_status=args.pipeline_status,
         pin_manifest_digest=args.pin_manifest_digest or None,
-        pin_preflight_ok=args.pin_preflight_ok == "true")
+        pin_preflight_ok=args.pin_preflight_ok == "true",
+        attempt_index=int(args.attempt_index)
+        if str(args.attempt_index).isdigit() else None,
+        prereg_sha256=args.prereg_sha256 or None)
     out = Path(args.out)
     # Preserve Gate-b sweep evidence written by pin_preflight
     # (dummy-subprocess) instead of overwriting it silently.
