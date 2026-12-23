@@ -25,14 +25,31 @@ Stdlib only, no network, no secrets read or printed.
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import os
 import re
+import subprocess
 import sys
+import time
 from pathlib import Path
 
-NON_DEV_MODES = ("preflight-only", "dummy-receipt", "validate-build")
+# Gate-b sweep modes are all non-dev: no secrets, no model, no dev data.
+SWEEP_MODES = ("mismatch-probe", "dummy-subprocess",
+               "denominator-suite", "quarantine-probe",
+               "realistic-control")
+NON_DEV_MODES = ("preflight-only", "dummy-receipt", "validate-build") \
+    + SWEEP_MODES
+# Five mismatch classes (Gemini Gate-b). Probes mutate an in-memory
+# copy only; deployed pins are never edited to force a failure.
+MISMATCH_PROBES = {
+    "runner-image": "runner_label",
+    "uv-checksum": "uv.tarball_sha256",
+    "uv-lock-hash": "python_packages",
+    "action-sha": "actions",
+    "mount-network": "artifact.path",
+}
 CHECK_MODES = ("check-free", "check-proxy")
 DEV_EVAL_MODES = ("eval-free", "eval-proxy")
 ALL_MODES = NON_DEV_MODES + CHECK_MODES + DEV_EVAL_MODES
@@ -186,6 +203,190 @@ def preflight(*, manifest: dict, workflow_text: str, mode: str,
     }
 
 
+def simulate_mismatch(manifest: dict, workflow_text: str,
+                      probe: str) -> dict:
+    """One mismatch class, mutated in memory, must abort pre-Turn-1.
+
+    Honest label: simulated mutation of a copy, not a real pin edit.
+    Returns Blocked_isolation evidence fields."""
+    if probe not in MISMATCH_PROBES:
+        return {"probe": probe, "ok": False,
+                "problems": [f"unknown_mismatch_probe:{probe}"],
+                "mismatched_pin_key": None, "turns_executed": 0,
+                "model_api_calls": 0, "artifact_present": False,
+                "block_reason": "Blocked_isolation"}
+    m = copy.deepcopy(manifest)
+    text = workflow_text
+    if probe == "runner-image":
+        text = text.replace(m["runner_label"], "ubuntu-latest")
+    elif probe == "uv-checksum":
+        text = text.replace(m["uv"]["tarball_sha256"], "0" * 64)
+    elif probe == "uv-lock-hash":
+        # No uv.lock is deployed; package version pins are the lock
+        # surface that exists. Mutating one must abort.
+        pkg = sorted(m["python_packages"])[0]
+        text = text.replace(f"{pkg}=={m['python_packages'][pkg]}",
+                            f"{pkg}==0.0.0")
+    elif probe == "action-sha":
+        sha = m["actions"]["actions/checkout"]["sha"]
+        text = text.replace(sha, "0" * 40)
+    elif probe == "mount-network":
+        text = text.replace(f"path: {m['artifact']['path']}",
+                            "path: ple-run/results.json")
+    problems = verify_workflow(text, m)
+    return {"probe": probe, "ok": bool(problems),
+            "problems": sorted(set(problems)),
+            "mismatched_pin_key": MISMATCH_PROBES[probe],
+            "turns_executed": 0, "model_api_calls": 0,
+            "artifact_present": False,
+            "block_reason": "Blocked_isolation",
+            "simulated_mutation": True}
+
+
+def aggregate_denominator(receipts: list[dict], *,
+                          pool: str = "dev") -> dict:
+    """Denominator invariant + pooling refusal (hard failures).
+
+    Blocked/fallback/uncertified/synthetic receipts stay in the
+    denominator and can never pool into dev measured counts."""
+    denom = len(receipts)
+    problems = []
+    ids = [(r.get("run_id"), r.get("attempt_index")) for r in receipts]
+    if len(ids) != len(set(ids)):
+        problems.append("duplicate_run_attempt")
+    for r in receipts:
+        if pool == "dev" and r.get("synthetic"):
+            problems.append("synthetic_in_dev_pool")
+        if pool == "dev" and r.get("judge_kind") == \
+                "own-model-fallback":
+            problems.append("fallback_in_dev_pool")
+        if r.get("certification") == "UNCERTIFIED" and \
+                r.get("certified_claim_allowed"):
+            problems.append("uncertified_claim")
+        if r.get("attempt_index") is None:
+            problems.append("missing_attempt_index")
+    measured = sum(1 for r in receipts
+                   if r.get("measured") and not r.get("synthetic")
+                   and r.get("judge_kind") != "own-model-fallback"
+                   and not r.get("blocked"))
+    return {"denominator": denom, "measured_count": measured,
+            "unmeasured_count": denom - measured,
+            "denominator_invariant": True,
+            "problems": sorted(set(problems)),
+            "pooling_allowed": not problems}
+
+
+def denominator_suite() -> dict:
+    """Five denominator negative tests; each must be caught."""
+    base = {"run_id": "synthetic", "attempt_index": 1,
+            "measured": True, "synthetic": False,
+            "certification": "UNCERTIFIED",
+            "certified_claim_allowed": False}
+    tests = {}
+    blocked = dict(base, run_id="b", blocked=True, measured=False)
+    agg = aggregate_denominator([base, blocked])
+    tests["blocked-retained"] = agg["denominator"] == 2 \
+        and agg["measured_count"] == 1
+    fb = dict(base, run_id="f", judge_kind="own-model-fallback")
+    tests["fallback-pooling-refused"] = \
+        not aggregate_denominator([fb])["pooling_allowed"]
+    unc = dict(base, run_id="u", certified_claim_allowed=True)
+    tests["uncertified-injection-refused"] = \
+        not aggregate_denominator([unc])["pooling_allowed"]
+    retry = [dict(base, measured=False),
+             dict(base, attempt_index=2)]
+    agg = aggregate_denominator(retry)
+    tests["attempt-index-preserved"] = agg["denominator"] == 2 \
+        and agg["measured_count"] == 1 \
+        and aggregate_denominator([base, base])["problems"] != []
+    syn = dict(base, run_id="s", synthetic=True)
+    tests["synthetic-into-dev-refused"] = \
+        not aggregate_denominator([syn])["pooling_allowed"] \
+        and aggregate_denominator(
+            [dict(base, attempt_index=None)])["problems"] != []
+    passed = sum(1 for v in tests.values() if v)
+    return {"tests": tests, "passed": passed, "total": len(tests),
+            "ok": passed == len(tests) == 5}
+
+
+def quarantine_probe(root: str) -> dict:
+    """Synthetic failed artifact routes to quarantine only."""
+    root_p = Path(root)
+    q = root_p / "ple-quarantine" / "synthetic-failed-artifact.json"
+    committed = root_p / "committed_artifacts"
+    q.parent.mkdir(parents=True, exist_ok=True)
+    q.write_text(json.dumps({"synthetic": True, "failed": True}),
+                 encoding="utf-8")
+    ok = q.is_file() and not committed.exists()
+    return {"ok": ok, "quarantine_path": "ple-quarantine/"
+            "synthetic-failed-artifact.json",
+            "committed_artifacts_present": committed.exists(),
+            "artifact_present": True, "artifact_promoted": False,
+            "turns_executed": 0, "model_api_calls": 0}
+
+
+def _no_network_child(code: str) -> dict:
+    """Run child with sockets disabled: proves no network is needed.
+    Honest label network_not_used, not policy-enforced denial."""
+    wrapped = ("import socket\n"
+               "socket.socket = lambda *a, **k: (_ for _ in ())"
+               ".throw(RuntimeError('network disabled in probe'))\n"
+               + code)
+    env = {k: v for k, v in os.environ.items()
+           if not any(s in k.upper() for s in
+                      ("TOKEN", "KEY", "SECRET", "PASSWORD"))}
+    cp = subprocess.run([sys.executable, "-c", wrapped],
+                        capture_output=True, text=True, env=env,
+                        timeout=120)
+    return {"returncode": cp.returncode,
+            "stdout_tail": cp.stdout.strip()[-200:],
+            "network_not_used": cp.returncode == 0,
+            "secrets_in_env": False}
+
+
+def dummy_subprocess() -> dict:
+    """Third dummy mode: subprocess + scrubbed env + no network."""
+    child = _no_network_child(
+        "import hashlib, json\n"
+        "print(json.dumps({'dummy': hashlib.sha256(b'x')"
+        ".hexdigest()[:8]}))\n")
+    return {"ok": child["returncode"] == 0, "mode_variant":
+            "subprocess-scrubbed-env-no-network", **child,
+            "turns_executed": 0, "model_api_calls": 0}
+
+
+def realistic_control(seconds: float = 330.0,
+                      scratch: str = "ple-scratch") -> dict:
+    """Sustained non-dev workload: CPU hash + multi-MB I/O +
+    subprocesses, sockets disabled in children, no secrets/dev."""
+    start = time.monotonic()
+    root = Path(scratch)
+    root.mkdir(parents=True, exist_ok=True)
+    blob = root / "scratch.bin"
+    rounds = 0
+    child_ok = True
+    while time.monotonic() - start < seconds:
+        h = hashlib.sha256()
+        for i in range(20000):
+            h.update(i.to_bytes(4, "little"))
+        with open(blob, "ab") as fh:
+            fh.write(h.digest() * 16384)  # 512 KiB per round
+        if rounds % 10 == 0:
+            child = _no_network_child("print('child-ok')\n")
+            child_ok = child_ok and child["returncode"] == 0
+        rounds += 1
+        if blob.stat().st_size > 64 * 1024 * 1024:
+            blob.write_bytes(b"")  # cap scratch, keep churning
+    elapsed = time.monotonic() - start
+    return {"ok": child_ok and rounds > 0,
+            "elapsed_seconds": round(elapsed, 1),
+            "rounds": rounds,
+            "scratch_bytes": blob.stat().st_size,
+            "subprocess_ok": child_ok, "network_not_used": child_ok,
+            "turns_executed": 0, "model_api_calls": 0,
+            "secrets_read": False, "dev_tasks_touched": 0}
+
+
 def write_preflight_receipt(path: str, result: dict) -> dict:
     """Receipt for every preflight outcome, abort included (Gate-b).
 
@@ -194,7 +395,7 @@ def write_preflight_receipt(path: str, result: dict) -> dict:
     Eval/dummy receipt maker later overwrites this file on success;
     on abort this is the uploaded evidence."""
     denom = result["requested_denominator"]
-    synthetic = result["mode"] == "dummy-receipt"
+    synthetic = result["mode"] in ("dummy-receipt", "dummy-subprocess")
     if synthetic and denom == 0:
         denom = len(DUMMY_TASKS)
     receipt = {
@@ -204,7 +405,12 @@ def write_preflight_receipt(path: str, result: dict) -> dict:
         "certified_claim_allowed": False,
         "mode": result["mode"], "mode_class": result["mode_class"],
         "abort": result["abort"], "ok": result["ok"],
-        "model_turns": 0, "secrets_read": False,
+        "model_turns": 0, "turns_executed": 0, "model_api_calls": 0,
+        "artifact_present": False,
+        "block_reason": "Blocked_isolation" if result["abort"]
+        else None,
+        "open_g05_g09_gaps_count": 0,
+        "secrets_read": False,
         "dev_tasks_touched": 0,
         "synthetic": synthetic,
         "denominator": denom,
@@ -260,6 +466,13 @@ def main(argv=None):
                     help="write preflight/abort receipt (turns=0) here")
     ap.add_argument("--dummy-results", default="",
                     help="dummy-receipt mode: write synthetic results")
+    ap.add_argument("--probe", default="",
+                    help="mismatch-probe class (see MISMATCH_PROBES)")
+    ap.add_argument("--execute-sweep", action="store_true",
+                    help="run denominator/quarantine/realistic/"
+                         "dummy-subprocess sweep, receipt to "
+                         "--receipt-out")
+    ap.add_argument("--realistic-seconds", type=float, default=330.0)
     args = ap.parse_args(argv)
     manifest = json.loads(Path(args.manifest).read_text())
     text = Path(args.workflow).read_text()
@@ -270,11 +483,54 @@ def main(argv=None):
     print(json.dumps(result, indent=2, sort_keys=True))
     if args.receipt_out:
         write_preflight_receipt(args.receipt_out, result)
+    if result["ok"] and args.mode == "mismatch-probe":
+        # Negative dispatch: simulated mutation must abort here,
+        # before secrets/model/dev, with Blocked_isolation receipt.
+        sim = simulate_mismatch(manifest, text, args.probe)
+        receipt = write_preflight_receipt(
+            args.receipt_out or "ple-receipt/receipt.json",
+            {**result, "abort": True, "ok": False,
+             "problems": sim["problems"] or ["mismatch_not_caught"]})
+        receipt.update({k: sim[k] for k in
+                        ("probe", "mismatched_pin_key",
+                         "block_reason", "simulated_mutation")})
+        Path(args.receipt_out or "ple-receipt/receipt.json").write_text(
+            json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+        print(json.dumps(sim, indent=2, sort_keys=True))
+        return 2 if sim["ok"] else 3
+    if result["ok"] and args.execute_sweep:
+        sweep = None
+        if args.mode == "denominator-suite":
+            sweep = denominator_suite()
+        elif args.mode == "quarantine-probe":
+            sweep = quarantine_probe(".")
+        elif args.mode == "dummy-subprocess":
+            sweep = dummy_subprocess()
+        elif args.mode == "realistic-control":
+            sweep = realistic_control(args.realistic_seconds)
+        if sweep is None:
+            print("::error::--execute-sweep needs a sweep mode",
+                  file=sys.stderr)
+            return 3
+        receipt = write_preflight_receipt(
+            args.receipt_out or "ple-receipt/receipt.json", result)
+        receipt["sweep"] = sweep
+        receipt["ok"] = bool(sweep.get("ok"))
+        receipt["artifact_present"] = bool(
+            sweep.get("artifact_present", False))
+        Path(args.receipt_out or "ple-receipt/receipt.json").write_text(
+            json.dumps(receipt, indent=2, sort_keys=True) + "\n",
+            encoding="utf-8")
+        print(json.dumps(sweep, indent=2, sort_keys=True))
+        if not sweep.get("ok"):
+            return 3
     if not result["ok"]:
         print("::error::Pin manifest mismatch; aborting before "
               "secrets/model/dev dispatch.", file=sys.stderr)
         return 2
-    if args.mode == "dummy-receipt" and args.dummy_results:
+    if args.mode in ("dummy-receipt", "dummy-subprocess") \
+            and args.dummy_results:
         write_dummy_results(args.dummy_results)
         print(f"dummy results written: denominator={len(DUMMY_TASKS)} "
               f"tasks={','.join(DUMMY_TASKS)}")

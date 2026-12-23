@@ -122,7 +122,7 @@ def build_receipt(*, results_path, mode, requested_tasks, run_id,
     measured_ids = {r["task_id"] for r in rows if r["measured"]}
     if requested:
         measured_ids &= set(requested)
-    synthetic = mode == "dummy-receipt"
+    synthetic = mode in ("dummy-receipt", "dummy-subprocess")
     # Gate-b dummy counts: synthetic rows NEVER count as real measured.
     dummy_measured_count = len(measured_ids) if synthetic else 0
     measured_count = 0 if synthetic else len(measured_ids)
@@ -252,6 +252,15 @@ def main(argv=None):
         pin_manifest_digest=args.pin_manifest_digest or None,
         pin_preflight_ok=args.pin_preflight_ok == "true")
     out = Path(args.out)
+    # Preserve Gate-b sweep evidence written by pin_preflight
+    # (dummy-subprocess) instead of overwriting it silently.
+    if out.is_file():
+        try:
+            prior = json.loads(out.read_text(encoding="utf-8"))
+            if isinstance(prior, dict) and "sweep" in prior:
+                receipt["sweep"] = prior["sweep"]
+        except Exception:
+            pass
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n",
                    encoding="utf-8")

@@ -7,7 +7,7 @@ on:
       mode:
         description: "preflight-only/dummy-receipt/validate-build = non-dev, no secrets | check | eval = dev"
         type: choice
-        options: [preflight-only, dummy-receipt, validate-build, check-free, eval-free, check-proxy, eval-proxy]
+        options: [preflight-only, dummy-receipt, validate-build, mismatch-probe, dummy-subprocess, denominator-suite, quarantine-probe, realistic-control, check-free, eval-free, check-proxy, eval-proxy]
         default: validate-build
       harness_path:
         description: "Submission dir in this repo (contains submission.yaml)"
@@ -17,6 +17,11 @@ on:
         description: "Eval only: comma-separated dev task ids (blank = all 29; keep small, 6h job cap)"
         type: string
         default: ""
+      probe:
+        description: "mismatch-probe only: mismatch class"
+        type: choice
+        options: [runner-image, uv-checksum, uv-lock-hash, action-sha, mount-network]
+        default: runner-image
       free_model:
         description: "Eval/check-free only: AI Studio free model id"
         type: string
@@ -51,11 +56,11 @@ jobs:
           set -euxo pipefail
           python3 tools/pin_preflight.py --manifest pin_manifest.json \
             --workflow .github/workflows/ple-v0-iso.yml \
-            --mode "${{ inputs.mode }}" --tasks "${{ inputs.tasks }}" \
+            --mode "${{ inputs.mode }}" --tasks "${{ inputs.tasks }}" --probe "${{ inputs.probe }}" \
             --receipt-out ple-receipt/receipt.json
 
       - name: Runner + Docker proof (free, no secrets)
-        if: inputs.mode != 'preflight-only' && inputs.mode != 'dummy-receipt' 
+        if: inputs.mode == 'validate-build' || startsWith(inputs.mode, 'check-') || startsWith(inputs.mode, 'eval-')
         run: |
           set -euxo pipefail
           nproc; free -h; df -h /
@@ -63,7 +68,7 @@ jobs:
           docker info --format '{{.ServerVersion}} cpus={{.NCPU}} mem={{.MemTotal}}'
 
       - name: Install uv + clone pinned PLE kit
-        if: inputs.mode != 'preflight-only' && inputs.mode != 'dummy-receipt'
+        if: inputs.mode == 'validate-build' || startsWith(inputs.mode, 'check-') || startsWith(inputs.mode, 'eval-')
         run: |
           set -euxo pipefail
           # G09: uv pinned by version + SHA-256 (verified vs release .sha256)
@@ -81,7 +86,7 @@ jobs:
           git -C ple-kit checkout "$KIT_COMMIT"
 
       - name: Harness unit tests + kit validate (no secrets, no model)
-        if: inputs.mode != 'preflight-only' && inputs.mode != 'dummy-receipt'
+        if: inputs.mode == 'validate-build' || startsWith(inputs.mode, 'check-') || startsWith(inputs.mode, 'eval-')
         run: |
           set -euxo pipefail
           python3 "$HARNESS/tests/test_norotron.py"
@@ -164,21 +169,35 @@ jobs:
             uv run python eval/run.py "$HARNESS" --trials 1 --out ../ple-run
           fi
 
+      # Gate-b sweep execution (non-dev, no secrets/model/dev):
+      # denominator 5/5, quarantine 1/1, dummy-subprocess (3rd dummy
+      # mode), realistic-control 330s sustained CPU/IO/subprocess.
+      - name: Gate-b sweep execution (non-dev)
+        if: inputs.mode == 'denominator-suite' || inputs.mode == 'quarantine-probe' || inputs.mode == 'dummy-subprocess' || inputs.mode == 'realistic-control'
+        run: |
+          set -euxo pipefail
+          python3 tools/pin_preflight.py --manifest pin_manifest.json \
+            --workflow .github/workflows/ple-v0-iso.yml \
+            --mode "${{ inputs.mode }}" --execute-sweep \
+            --realistic-seconds 330 \
+            --receipt-out ple-receipt/receipt.json
+          cat ple-receipt/receipt.json
+
       # G05/G06: upload ONLY the redacted receipt. Raw results.json and
       # deliverables never leave the runner; receipt has counts/digests
       # only (no scores). Retention 7d; public artifact = receipt only.
       # Non-dev dummy: synthetic denominator-5 results, no model/dev/secrets.
       - name: Dummy synthetic results (non-dev, denominator 5)
-        if: inputs.mode == 'dummy-receipt'
+        if: inputs.mode == 'dummy-receipt' || inputs.mode == 'dummy-subprocess'
         run: |
           set -euxo pipefail
           python3 tools/pin_preflight.py --manifest pin_manifest.json \
             --workflow .github/workflows/ple-v0-iso.yml \
-            --mode dummy-receipt --dummy-results ple-run/results.json
+            --mode "${{ inputs.mode }}" --dummy-results ple-run/results.json
           echo "PLE_TASKS=dummy-1,dummy-2,dummy-3,dummy-4,dummy-5" >> "$GITHUB_ENV"
 
       - name: Make redacted receipt (always, counts + digests only)
-        if: always() && (startsWith(inputs.mode, 'eval-') || inputs.mode == 'dummy-receipt')
+        if: always() && (startsWith(inputs.mode, 'eval-') || inputs.mode == 'dummy-receipt' || inputs.mode == 'dummy-subprocess')
         env:
           PLE_MODE: ${{ inputs.mode }}
           PLE_TASKS: ${{ inputs.tasks }}
@@ -186,7 +205,7 @@ jobs:
         run: |
           set -euxo pipefail
           TASKS="${{ inputs.tasks }}"
-          if [ "${{ inputs.mode }}" = "dummy-receipt" ]; then
+          if [ "${{ inputs.mode }}" = "dummy-receipt" ] || [ "${{ inputs.mode }}" = "dummy-subprocess" ]; then
             TASKS="dummy-1,dummy-2,dummy-3,dummy-4,dummy-5"
           fi
           python3 tools/make_redacted_receipt.py \
@@ -199,7 +218,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2 G08 SHA-pinned
         with:
-          name: ple-v0-iso-receipt
+          name: ple-v0-iso-receipt-${{ github.run_id }}-${{ github.run_attempt }}
           path: ple-receipt/receipt.json
           if-no-files-found: error
           retention-days: 7
